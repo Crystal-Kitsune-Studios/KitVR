@@ -49,6 +49,8 @@ private:
     GLint eyePositionUniform_ = -1;
     GLint textUniform_ = -1;
     GLint textLengthUniform_ = -1;
+    GLint samplerUniform_ = -1;
+    GLuint texture_ = 0;
     uint64_t startUs_ = 0;
     uint64_t phaseStartUs_ = 0;
     Phase phase_ = Phase::Connecting;
