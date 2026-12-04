@@ -1,0 +1,25 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "kitvr_steamlink_touch",
+  "device_class": "TrackedDeviceClass_Controller",
+  "resource_root": "kitvr_steamlink",
+  "driver_name": "kitvr_steamlink",
+  "input_bindingui_mode": "controller_handed",
+  "legacy_binding": "{kitvr_steamlink}/input/legacy_bindings_kitvr_steamlink_touch.json",
+  "input_source": {
+    "/input/trigger": { "type": "trigger", "value": true, "click": true, "order": 1 },
+    "/input/grip": { "type": "trigger", "value": true, "click": true, "order": 2 },
+    "/input/primary": { "type": "button", "click": true, "order": 3 },
+    "/input/secondary": { "type": "button", "click": true, "order": 4 },
+    "/input/menu": { "type": "button", "click": true, "order": 5 },
+    "/input/joystick": { "type": "joystick", "click": true, "order": 6 },
+    "/pose/raw": { "type": "pose" },
+    "/pose/aim": { "type": "pose" }
+  },
+  "default_bindings": [
+    {
+      "app_key": "openvr.component.vrcompositor",
+      "binding_url": "vrcompositor_bindings_kitvr_steamlink_touch.json"
+    }
+  ]
+}

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -38,6 +39,17 @@ int main() {
     if (u32(base, 8) != 4 || u32(base, 12) != 2 || u32(base, 16) != kitvr::RingFormatRgba8 ||
         u32(base, 20) != 16 || u32(base, 24) != 32 || u64(base, 32) != 1 || u64(base, 40) == 0) return 7;
     if (std::memcmp(base + kitvr::kRingHeaderBytes, pixels.data(), pixels.size()) != 0) return 8;
+
+    HANDLE mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, L"Local\\kitvr-frame-ring-test.mutex");
+    if (!mutex || WaitForSingleObject(mutex, 1000) != WAIT_OBJECT_0) return 13;
+    std::vector<uint8_t> second(pixels.size(), 0xAA);
+    bool published = false;
+    std::thread producer([&] { published = ring.publish(4, 2, kitvr::RingFormatRgba8, second.data(), 16); });
+    producer.join();
+    if (!published || u64(base, 32) != 1 ||
+        std::memcmp(base + kitvr::kRingHeaderBytes, pixels.data(), pixels.size()) != 0) return 14;
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
 
     // Padded rows, as D3D11 Map returns them, and a larger frame that commits more pages.
     const uint32_t width = 1832, height = 1920, pitch = width * 4 + 64;

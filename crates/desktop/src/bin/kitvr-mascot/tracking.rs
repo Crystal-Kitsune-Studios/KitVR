@@ -255,6 +255,34 @@ mod tests {
     }
 
     #[test]
+    fn controller_menu_receives_tracking_button_and_navigation() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let address = socket.local_addr().unwrap();
+        let mut feed = Feed { socket, state: TrackingState::default() };
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let mut controls = crate::ControllerMenu::default();
+        let mut input = packet(1);
+        input.left.buttons = crate::MENU_BUTTON;
+        let mut bytes = Vec::new();
+        input.write_to(&mut bytes);
+        sender.send_to(&bytes, address).unwrap();
+        let frame = feed.poll(Instant::now()).unwrap().unwrap();
+        assert!(controls.update(Some(&frame.tracking)).toggle);
+
+        input.seq = 2;
+        input.left.buttons = crate::SELECT_BUTTON;
+        input.left.stick[1] = -1.0;
+        bytes.clear();
+        input.write_to(&mut bytes);
+        sender.send_to(&bytes, address).unwrap();
+        let frame = feed.poll(Instant::now()).unwrap().unwrap();
+        let actions = controls.update(Some(&frame.tracking));
+        assert_eq!(actions.move_by, 1);
+        assert!(actions.select);
+    }
+
+    #[test]
     fn receives_quest_extended_tracking_and_rejects_truncated_or_oversized_packets() {
         let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         socket.set_nonblocking(true).unwrap();

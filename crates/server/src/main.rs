@@ -3,6 +3,7 @@ mod bridge;
 #[cfg(any(target_os = "linux", windows))]
 mod mouse;
 mod platform;
+mod pairing;
 #[cfg(any(target_os = "linux", windows))]
 mod steamvr;
 #[cfg(target_os = "linux")]
@@ -10,7 +11,7 @@ mod wayland;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -59,6 +60,7 @@ Input:
   --avatar-tracking            forward tracking to a local desktop avatar on UDP loopback.
 
 Security:
+  --pair                        open a temporary six-digit pairing window
   --show-pairing-key            print the existing Quest pairing key and exit
 
 Requires ffmpeg on PATH, or set KITVR_FFMPEG to its full path.
@@ -197,23 +199,7 @@ fn host_name() -> String {
 }
 
 fn pairing_key_path() -> io::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("KITVR_PAIRING_KEY_FILE") {
-        return Ok(PathBuf::from(path));
-    }
-    #[cfg(windows)]
-    let root = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
-        })
-        .ok_or_else(|| io::Error::other("APPDATA or USERPROFILE is required for pairing key storage"))?;
-    #[cfg(not(windows))]
-    let root = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .ok_or_else(|| io::Error::other("XDG_CONFIG_HOME or HOME is required for pairing key storage"))?;
-    Ok(root.join("kitvr").join("pairing.key"))
+    kitvr_core::paired_devices::pairing_key_path()
 }
 
 fn decode_pairing_key(contents: &str) -> io::Result<[u8; 32]> {
@@ -302,7 +288,7 @@ fn load_or_create_pairing_key() -> io::Result<[u8; 32]> {
     }
 }
 
-fn authenticate_control(stream: &mut TcpStream, pairing_key: &[u8; 32]) -> io::Result<SessionKeys> {
+fn authenticate_control(stream: &mut TcpStream, pairing_keys: &[[u8; 32]]) -> io::Result<(SessionKeys, [u8; 32])> {
     const HANDSHAKE_LEN: usize = 68;
     let mut request = [0; HANDSHAKE_LEN];
     stream.read_exact(&mut request)?;
@@ -310,8 +296,9 @@ fn authenticate_control(stream: &mut TcpStream, pairing_key: &[u8; 32]) -> io::R
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "secure handshake required"));
     }
     let client_nonce: [u8; 32] = request[4..36].try_into().unwrap();
-    crypto::verify_client_authenticator(pairing_key, &client_nonce, &request[36..])
-        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
+    let pairing_key = pairing_keys.iter()
+        .find(|key| crypto::verify_client_authenticator(key, &client_nonce, &request[36..]).is_ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "pairing credential rejected"))?;
 
     let mut server_nonce = [0; 32];
     crypto::random_bytes(&mut server_nonce)
@@ -322,8 +309,15 @@ fn authenticate_control(stream: &mut TcpStream, pairing_key: &[u8; 32]) -> io::R
     response.extend_from_slice(&server_nonce);
     response.extend_from_slice(&proof);
     stream.write_all(&response)?;
-    crypto::derive_session_keys(pairing_key, &client_nonce, &server_nonce)
-        .map_err(|error| io::Error::other(error.to_string()))
+    let keys = crypto::derive_session_keys(pairing_key, &client_nonce, &server_nonce)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok((keys, *pairing_key))
+}
+
+fn authorized_keys(path: &std::path::Path) -> io::Result<Vec<[u8; 32]>> {
+    let (legacy, mut devices) = kitvr_core::paired_devices::credentials(path)?;
+    devices.push(legacy);
+    Ok(devices)
 }
 
 struct SecureControlReader {
@@ -398,7 +392,17 @@ fn publish_discovery(name: &str) -> Option<ServiceDaemon> {
     let host_label = if host_label.is_empty() { "kitvr" } else { &host_label };
     let hostname = format!("kitvr-{host_label}.local.");
     let instance = format!("KitVR on {name}");
-    let properties = [("ver", "2"), ("name", name)];
+    let mut properties = vec![("ver", "2"), ("name", name)];
+    let advertised_addresses = match discovery_ipv4_addresses() {
+        Ok(addresses) => discovery_ip_property(&addresses),
+        Err(error) => {
+            eprintln!("could not enumerate network addresses for discovery: {error}");
+            None
+        }
+    };
+    if let Some(addresses) = advertised_addresses.as_deref() {
+        properties.push(("ips", addresses));
+    }
     let service = match ServiceInfo::new(
         "_kitvr._tcp.local.",
         &instance,
@@ -419,6 +423,45 @@ fn publish_discovery(name: &str) -> Option<ServiceDaemon> {
     }
     println!("discovery: _kitvr._tcp.local.");
     Some(daemon)
+}
+
+fn discovery_ipv4_addresses() -> io::Result<Vec<Ipv4Addr>> {
+    let mut addresses: Vec<Ipv4Addr> = if_addrs::get_if_addrs()?
+        .into_iter()
+        .filter_map(|interface| match interface.ip() {
+            std::net::IpAddr::V4(address) if is_discovery_ipv4(address) => Some(address),
+            _ => None,
+        })
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
+}
+
+fn is_discovery_ipv4(address: Ipv4Addr) -> bool {
+    !address.is_loopback()
+        && !address.is_link_local()
+        && !address.is_unspecified()
+        && !address.is_multicast()
+        && address != Ipv4Addr::BROADCAST
+}
+
+fn discovery_ip_property(addresses: &[Ipv4Addr]) -> Option<String> {
+    const MAX_VALUE_LENGTH: usize = 240;
+
+    let mut value = String::new();
+    for address in addresses {
+        let address = address.to_string();
+        let additional_length = address.len() + usize::from(!value.is_empty());
+        if value.len() + additional_length > MAX_VALUE_LENGTH {
+            break;
+        }
+        if !value.is_empty() {
+            value.push(',');
+        }
+        value.push_str(&address);
+    }
+    (!value.is_empty()).then_some(value)
 }
 
 /// Blocks until the first tracking packet reveals the client's UDP address.
@@ -460,6 +503,7 @@ fn accepts_media_sender(
 fn handle_control(
     mut s: TcpStream,
     pairing_key: &[u8; 32],
+    credential_path: Option<&std::path::Path>,
     settings: &bridge::Settings,
     audio_cfg: &audio::AudioSettings,
     udp: &Arc<UdpSocket>,
@@ -469,7 +513,11 @@ fn handle_control(
 ) -> io::Result<()> {
     let peer_ip = s.peer_addr()?.ip();
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let keys = authenticate_control(&mut s, pairing_key)?;
+    let candidates = match credential_path {
+        Some(path) => authorized_keys(path)?,
+        None => vec![*pairing_key],
+    };
+    let (keys, authenticated_key) = authenticate_control(&mut s, &candidates)?;
     s.set_read_timeout(Some(idle_timeout.min(Duration::from_millis(200))))?;
     let video_control = s.try_clone()?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -624,7 +672,18 @@ fn handle_control(
     let mut last_message = Instant::now();
     let mut encrypted_reader = SecureControlReader::new();
     let mut server_sequence = 0;
+    let mut last_credential_check = Instant::now();
     let result = 'conn: loop {
+        if last_credential_check.elapsed() >= Duration::from_secs(1) {
+            if let Some(path) = credential_path {
+                match authorized_keys(path) {
+                    Ok(keys) if keys.contains(&authenticated_key) => {}
+                    Ok(_) => break Err(io::Error::new(io::ErrorKind::PermissionDenied, "pairing credential revoked")),
+                    Err(error) => break Err(error),
+                }
+            }
+            last_credential_check = Instant::now();
+        }
         if last_message.elapsed() >= idle_timeout {
             break Err(io::Error::new(io::ErrorKind::TimedOut, "control connection timed out"));
         }
@@ -720,6 +779,10 @@ fn handle_control(
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args().any(|arg| arg == "--pair") {
+        load_or_create_pairing_key()?;
+        return pairing::serve();
+    }
     if std::env::args().any(|arg| arg == "--show-pairing-key") {
         let key = read_pairing_key()?;
         println!("pairing key (keep it private): {}", encode_pairing_key(&key));
@@ -755,6 +818,7 @@ fn main() -> io::Result<()> {
     println!("using the ffmpeg bridge: {settings:?}");
     println!("audio: {audio_cfg:?}");
     let pairing_key = load_or_create_pairing_key()?;
+    let credential_path = pairing_key_path()?;
 
     let listener = TcpListener::bind(("0.0.0.0", CONTROL_PORT))?;
     println!("listening: control TCP {CONTROL_PORT}, media UDP {MEDIA_PORT} per session");
@@ -768,9 +832,9 @@ fn main() -> io::Result<()> {
                 let _ = s.set_nodelay(true);
                 let result = media_socket(&s, MEDIA_PORT).and_then(|socket| {
                     #[cfg(any(target_os = "linux", windows))]
-                    { handle_control(s, &pairing_key, &settings, &audio_cfg, &Arc::new(socket), avatar_socket.clone(), mouse.clone(), CONTROL_IDLE_TIMEOUT) }
+                    { handle_control(s, &pairing_key, Some(&credential_path), &settings, &audio_cfg, &Arc::new(socket), avatar_socket.clone(), mouse.clone(), CONTROL_IDLE_TIMEOUT) }
                     #[cfg(not(any(target_os = "linux", windows)))]
-                    { handle_control(s, &pairing_key, &settings, &audio_cfg, &Arc::new(socket), avatar_socket.clone(), CONTROL_IDLE_TIMEOUT) }
+                    { handle_control(s, &pairing_key, Some(&credential_path), &settings, &audio_cfg, &Arc::new(socket), avatar_socket.clone(), CONTROL_IDLE_TIMEOUT) }
                 });
                 if let Err(e) = result {
                     eprintln!("connection error: {e}");
@@ -785,6 +849,29 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_addresses_exclude_non_routable_ipv4_addresses() {
+        assert!(!is_discovery_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!is_discovery_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!is_discovery_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_discovery_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(!is_discovery_ipv4(Ipv4Addr::BROADCAST));
+        assert!(is_discovery_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+    }
+
+    #[test]
+    fn discovery_ip_property_contains_only_complete_addresses_within_txt_limit() {
+        let addresses = (0..32)
+            .map(|octet| Ipv4Addr::new(123, 234, octet, 156))
+            .collect::<Vec<_>>();
+        let property = discovery_ip_property(&addresses).unwrap();
+        assert!(property.len() <= 240);
+        assert!(property
+            .split(',')
+            .all(|address| address.parse::<Ipv4Addr>().is_ok()));
+        assert!(property.starts_with("123.234.0.156,123.234.1.156"));
+    }
 
     fn authenticate_test_client(stream: &mut TcpStream, key: &[u8; 32]) -> SessionKeys {
         let client_nonce = [3; 32];
@@ -839,7 +926,7 @@ mod tests {
             let audio = audio::AudioSettings { capture: None, mic_output: None };
             let key = [7; 32];
             handle_control(
-                server, &key, &settings, &audio, &udp, None,
+                server, &key, None, &settings, &audio, &udp, None,
                 #[cfg(any(target_os = "linux", windows))]
                 None,
                 Duration::from_millis(700),
@@ -869,6 +956,74 @@ mod tests {
             assert_eq!(decode_message(&response).unwrap().0, Message::Pong { ts_us });
         }
         assert_eq!(worker.join().unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn revocation_ends_active_session_and_preserves_other_device() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("kitvr-session-revoke-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let key_path = root.join("pairing.key");
+        std::fs::write(&key_path, kitvr_core::paired_devices::encode_key(&[1; 32]))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let devices = kitvr_core::paired_devices::devices_path(&key_path);
+        for (uuid, key) in [("one", [2; 32]), ("two", [3; 32])] {
+            kitvr_core::paired_devices::record(&devices, kitvr_core::paired_devices::PairedDevice {
+                uuid: uuid.into(), name: uuid.into(),
+                credential: Some(kitvr_core::paired_devices::encode_key(&key)),
+            })?;
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let (server, _) = listener.accept()?;
+        let udp = Arc::new(media_socket(&server, 0)?);
+        let server_path = key_path.clone();
+        let worker = thread::spawn(move || {
+            handle_control(
+                server, &[1; 32], Some(&server_path), &bridge::Settings::default(),
+                &audio::AudioSettings { capture: None, mic_output: None }, &udp, None,
+                #[cfg(any(target_os = "linux", windows))]
+                None,
+                Duration::from_secs(10),
+            )
+        });
+        authenticate_test_client(&mut client, &[2; 32]);
+        kitvr_core::paired_devices::revoke(&key_path, Some("one"))?;
+        assert_eq!(worker.join().unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let candidates = authorized_keys(&key_path)?;
+        assert!(!candidates.contains(&[1; 32]));
+        assert!(!candidates.contains(&[2; 32]));
+        assert!(candidates.contains(&[3; 32]));
+        for (key, accepted) in [([1; 32], false), ([2; 32], false), ([3; 32], true)] {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            let mut client = TcpStream::connect(listener.local_addr()?)?;
+            let (mut server, _) = listener.accept()?;
+            let candidates = candidates.clone();
+            let worker = thread::spawn(move || authenticate_control(&mut server, &candidates));
+            let nonce = [4; 32];
+            client.write_all(b"KVH2")?;
+            client.write_all(&nonce)?;
+            client.write_all(&crypto::client_authenticator(&key, &nonce))?;
+            let mut response = [0; 68];
+            if accepted {
+                client.read_exact(&mut response)?;
+                assert!(worker.join().unwrap().is_ok());
+            } else {
+                assert_eq!(worker.join().unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(client.read(&mut response)?, 0);
+            }
+        }
+        std::fs::remove_file(key_path)?;
+        std::fs::remove_file(&devices)?;
+        let mut lock_path = devices.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        std::fs::remove_file(std::path::PathBuf::from(lock_path))?;
+        std::fs::remove_dir(root)?;
         Ok(())
     }
 

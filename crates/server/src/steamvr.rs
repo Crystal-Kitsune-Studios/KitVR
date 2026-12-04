@@ -7,7 +7,7 @@
 //! rawvideo. The layout is documented in `linux/README.md`.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Shared memory name, also overridable with `KITVR_STEAMVR_SHM` on both sides.
@@ -15,7 +15,6 @@ pub const DEFAULT_NAME: &str = "kitvr-steamvr";
 
 const MAGIC: u32 = 0x4B56_5246; // "KVRF"
 const LEGACY_VERSION: u32 = 1;
-#[cfg(unix)]
 const LOCKED_VERSION: u32 = 2;
 const HEADER_BYTES: usize = 48;
 const FRAME_ID_OFFSET: usize = 32;
@@ -29,11 +28,11 @@ pub const FORMAT_X2BGR10: u32 = 3;
 #[derive(Debug)]
 pub struct SteamVrRing {
     mapping: Mapping,
+    name: String,
     width: u32,
     height: u32,
     format: u32,
     last_frame: AtomicU64,
-    geometry_warned: AtomicBool,
 }
 
 // The mapping is owned by this struct and is only ever read after construction.
@@ -51,6 +50,8 @@ struct Mapping {
     lock: std::sync::Mutex<()>,
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    mutex: windows_sys::Win32::Foundation::HANDLE,
 }
 
 #[cfg(unix)]
@@ -140,10 +141,13 @@ impl Drop for Mapping {
 #[cfg(windows)]
 impl Mapping {
     fn open(name: &str) -> io::Result<Self> {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND};
         use windows_sys::Win32::System::Memory::{
             MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
             MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenMutexW, MUTEX_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
         };
         let full_name = if name.contains('\\') { name.to_string() } else { format!("Local\\{name}") };
         let wide: Vec<u16> = full_name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -163,6 +167,19 @@ impl Mapping {
             unsafe { CloseHandle(handle) };
             return Err(error);
         }
+        let mutex_name: Vec<u16> = format!("{full_name}.mutex").encode_utf16()
+            .chain(std::iter::once(0)).collect();
+        let mutex = unsafe {
+            OpenMutexW(MUTEX_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE, 0, mutex_name.as_ptr())
+        };
+        if mutex.is_null() && unsafe { GetLastError() } != ERROR_FILE_NOT_FOUND {
+            let error = io::Error::last_os_error();
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
+                CloseHandle(handle);
+            }
+            return Err(error);
+        }
         // The driver reserves a large section and commits pages as frames grow, so the readable
         // size is the committed region at the start of the view.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -174,12 +191,45 @@ impl Mapping {
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
                 CloseHandle(handle);
+                if !mutex.is_null() { CloseHandle(mutex); }
             }
             return Err(io::Error::other(
                 "SteamVR frame ring is not ready yet; the driver has not published a frame",
             ));
         }
-        Ok(Self { base: view.Value as *mut u8, len: info.RegionSize, handle })
+        Ok(Self { base: view.Value as *mut u8, len: info.RegionSize, handle, mutex })
+    }
+
+    fn lock_shared(&self) -> io::Result<MappingLock<'_>> {
+        use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
+        if self.mutex.is_null() {
+            return Ok(MappingLock { mapping: self, locked: false });
+        }
+        match unsafe { WaitForSingleObject(self.mutex, 1000) } {
+            WAIT_OBJECT_0 => Ok(MappingLock { mapping: self, locked: true }),
+            WAIT_ABANDONED => {
+                unsafe { ReleaseMutex(self.mutex) };
+                Err(io::Error::other("SteamVR frame writer exited while publishing"))
+            }
+            WAIT_TIMEOUT => Err(io::Error::new(io::ErrorKind::TimedOut, "SteamVR frame ring lock timed out")),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct MappingLock<'a> {
+    mapping: &'a Mapping,
+    locked: bool,
+}
+
+#[cfg(windows)]
+impl Drop for MappingLock<'_> {
+    fn drop(&mut self) {
+        if self.locked && unsafe { windows_sys::Win32::System::Threading::ReleaseMutex(self.mapping.mutex) } == 0 {
+            eprintln!("could not unlock SteamVR frame ring: {}", io::Error::last_os_error());
+        }
     }
 }
 
@@ -191,12 +241,32 @@ impl Drop for Mapping {
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.base as *mut core::ffi::c_void });
             CloseHandle(self.handle);
+            if !self.mutex.is_null() { CloseHandle(self.mutex); }
         }
     }
 }
 
 fn read_u32(base: *const u8, offset: usize) -> u32 {
     unsafe { std::ptr::read_unaligned(base.add(offset) as *const u32) }
+}
+
+fn valid_geometry(width: u32, height: u32, stride: u32, payload: u32) -> bool {
+    width > 0 && height > 0 && width.checked_mul(4) == Some(stride)
+        && stride.checked_mul(height) == Some(payload)
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::valid_geometry;
+
+    #[test]
+    fn rejects_incomplete_and_overflowing_frames() {
+        assert!(valid_geometry(2, 2, 8, 16));
+        assert!(!valid_geometry(2, 2, 8, 8));
+        assert!(!valid_geometry(2, 2, 4, 8));
+        assert!(!valid_geometry(u32::MAX, 1, 0, 0));
+        assert!(!valid_geometry(1, u32::MAX, 4, 0));
+    }
 }
 
 impl SteamVrRing {
@@ -206,7 +276,6 @@ impl SteamVrRing {
         let mapping = Mapping::open(name)?;
         let base = mapping.base;
         let len = mapping.len;
-        #[cfg(unix)]
         let lock = mapping.lock_shared()?;
         if len < HEADER_BYTES {
             return Err(io::Error::other(
@@ -220,49 +289,47 @@ impl SteamVrRing {
             return Err(fail("SteamVR frame ring has the wrong magic number".to_string()));
         }
         let version = read_u32(base, 4);
-        #[cfg(unix)]
         let supported = version == LEGACY_VERSION || version == LOCKED_VERSION;
         #[cfg(windows)]
-        let supported = version == LEGACY_VERSION;
+        if version == LOCKED_VERSION && mapping.mutex.is_null() {
+            return Err(fail("SteamVR frame ring mutex is missing".to_string()));
+        }
         if !supported {
             return Err(fail(format!(
                 "SteamVR frame ring version {version} is not supported"
             )));
         }
-        #[cfg(unix)]
         if version == LEGACY_VERSION {
-            eprintln!("SteamVR capture uses the legacy unsynchronized frame ring; update the Vulkan layer to avoid torn frames");
+            eprintln!("SteamVR capture uses the legacy unsynchronized frame ring; update the capture component to avoid torn frames");
         }
         let width = read_u32(base, 8);
         let height = read_u32(base, 12);
         let format = read_u32(base, 16);
         let stride = read_u32(base, 20);
         let payload = read_u32(base, 24);
-        if width == 0 || height == 0 {
-            return Err(fail("SteamVR frame ring has no frame geometry yet".to_string()));
-        }
         if ![FORMAT_BGRA8, FORMAT_RGBA8, FORMAT_X2RGB10, FORMAT_X2BGR10].contains(&format) {
             return Err(fail(format!("unsupported SteamVR frame format {format}")));
         }
-        if stride != width * 4 {
-            return Err(fail(format!(
-                "SteamVR frame stride {stride} does not match {width} pixels wide"
-            )));
+        if !valid_geometry(width, height, stride, payload) {
+            return Err(fail("SteamVR frame ring has invalid or incomplete frame geometry".to_string()));
         }
         if HEADER_BYTES + payload as usize > len {
             return Err(fail("SteamVR frame ring is smaller than its payload".to_string()));
         }
 
-        #[cfg(unix)]
         drop(lock);
         Ok(Arc::new(Self {
             mapping,
+            name: name.to_string(),
             width,
             height,
             format,
             last_frame: AtomicU64::new(0),
-            geometry_warned: AtomicBool::new(false),
         }))
+    }
+
+    pub fn reopen(&self) -> io::Result<Arc<Self>> {
+        Self::open(&self.name)
     }
 
     pub fn width(&self) -> u32 {
@@ -285,7 +352,6 @@ impl SteamVrRing {
 
     /// Copies the newest frame into `out` when it is newer than the previous call.
     pub fn read_frame(&self, out: &mut Vec<u8>) -> io::Result<bool> {
-        #[cfg(unix)]
         let _lock = self.mapping.lock_shared()?;
         let id = unsafe {
             (*(self.mapping.base.add(FRAME_ID_OFFSET) as *const AtomicU64)).load(Ordering::Acquire)
@@ -293,21 +359,17 @@ impl SteamVrRing {
         if id == 0 || id == self.last_frame.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        // ffmpeg was started for the geometry seen at open, and the mapping has the size seen at
-        // open, so frames published after the compositor resized its window are skipped.
+        // The encoder must be restarted with the new geometry rather than fed mixed-sized frames.
         let payload = read_u32(self.mapping.base, 24) as usize;
         if read_u32(self.mapping.base, 8) != self.width
             || read_u32(self.mapping.base, 12) != self.height
             || read_u32(self.mapping.base, 16) != self.format
+            || !valid_geometry(self.width, self.height, read_u32(self.mapping.base, 20), payload as u32)
             || HEADER_BYTES + payload > self.mapping.len
         {
-            if !self.geometry_warned.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "SteamVR frame size changed from {}x{}; restart the server to stream the new size",
-                    self.width, self.height
-                );
-            }
-            return Ok(false);
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("SteamVR frame geometry changed or became invalid (was {}x{}); reconnecting",
+                    self.width, self.height)));
         }
         let pixels = unsafe { std::slice::from_raw_parts(self.mapping.base.add(HEADER_BYTES), payload) };
         out.clear();
@@ -361,16 +423,52 @@ mod linux_tests {
         std::fs::remove_file(path).unwrap();
         assert_eq!(result, (true, vec![0x11; 16]));
     }
+
+    #[test]
+    fn reconnect_can_open_changed_geometry() {
+        let name = format!("kitvr-ring-resize-test-{}", std::process::id());
+        let path = std::path::Path::new("/dev/shm").join(&name);
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let len = HEADER_BYTES + 32;
+        file.set_len(len as u64).unwrap();
+        let mapped = unsafe {
+            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
+                       libc::MAP_SHARED, file.as_raw_fd(), 0)
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        let base = mapped as *mut u8;
+        for (i, value) in [MAGIC, LOCKED_VERSION, 2, 2, FORMAT_BGRA8, 8, 16, 0].iter().enumerate() {
+            unsafe { std::ptr::write_unaligned(base.add(i * 4) as *mut u32, *value) };
+        }
+        let ring = SteamVrRing::open(&name).unwrap();
+        unsafe {
+            std::ptr::write_unaligned(base.add(8) as *mut u32, 4);
+            std::ptr::write_unaligned(base.add(20) as *mut u32, 16);
+            std::ptr::write_unaligned(base.add(24) as *mut u32, 32);
+            (*(base.add(FRAME_ID_OFFSET) as *const AtomicU64)).store(1, Ordering::Release);
+        }
+        assert_eq!(ring.read_frame(&mut Vec::new()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let reopened = ring.reopen().unwrap();
+        assert_eq!((reopened.width(), reopened.height()), (4, 2));
+        assert!(reopened.read_frame(&mut Vec::new()).unwrap());
+        drop(reopened);
+        drop(ring);
+        unsafe { libc::munmap(mapped, len) };
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualAlloc, FILE_MAP_WRITE,
         MEM_COMMIT, PAGE_READWRITE, SEC_RESERVE,
     };
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
     // Mirrors the driver's FrameRing: a reserved section with only the frame's pages committed.
     #[test]
@@ -417,5 +515,48 @@ mod tests {
     fn missing_section_is_not_found() {
         let error = SteamVrRing::open("kitvr-steamvr-does-not-exist").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn waits_for_windows_writer_before_copying_frame() {
+        let name = format!("kitvr-windows-lock-test-{}", std::process::id());
+        let wide: Vec<u16> = format!("Local\\{name}").encode_utf16().chain(Some(0)).collect();
+        let mutex_wide: Vec<u16> = format!("Local\\{name}.mutex").encode_utf16().chain(Some(0)).collect();
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_wide.as_ptr()) };
+        assert!(!mutex.is_null());
+        let section = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, 65536, wide.as_ptr())
+        };
+        assert!(!section.is_null());
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0) };
+        assert!(!view.Value.is_null());
+        assert!(!unsafe { VirtualAlloc(view.Value, HEADER_BYTES + 16, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let base = view.Value as *mut u8;
+        for (i, value) in [MAGIC, LOCKED_VERSION, 2, 2, FORMAT_BGRA8, 8, 16, 0].iter().enumerate() {
+            unsafe { std::ptr::write_unaligned(base.add(i * 4) as *mut u32, *value) };
+        }
+        let ring = SteamVrRing::open(&name).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(mutex, 1000) }, windows_sys::Win32::Foundation::WAIT_OBJECT_0);
+        unsafe {
+            std::ptr::write_bytes(base.add(HEADER_BYTES), 0x11, 8);
+            (*(base.add(FRAME_ID_OFFSET) as *const AtomicU64)).store(1, Ordering::Release);
+        }
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let read = ring.read_frame(&mut frame).unwrap();
+            tx.send((read, frame)).unwrap();
+        });
+        let early = rx.recv_timeout(Duration::from_millis(100));
+        unsafe { std::ptr::write_bytes(base.add(HEADER_BYTES + 8), 0x11, 8) };
+        assert_ne!(unsafe { ReleaseMutex(mutex) }, 0);
+        let result = if early.is_ok() { early.unwrap() } else { rx.recv_timeout(Duration::from_secs(2)).unwrap() };
+        reader.join().unwrap();
+        assert_eq!(result, (true, vec![0x11; 16]));
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(section);
+            CloseHandle(mutex);
+        }
     }
 }

@@ -16,6 +16,8 @@ std::atomic<int> sendFailurePhase{1};
 std::atomic<bool> stallConnect{false};
 std::atomic<int> stalledFd{-1};
 std::atomic<int> stalledAttempts{0};
+std::mutex submittedMutex;
+std::vector<std::vector<uint8_t>> submittedFrames;
 }
 
 extern "C" int __real_connect(int, const sockaddr*, socklen_t);
@@ -57,7 +59,11 @@ bool VideoDecoder::start(ANativeWindow*, const char*, int, int, int) {
     running_ = true;
     return true;
 }
-bool VideoDecoder::submit(std::vector<uint8_t>&&, bool, int64_t) { return true; }
+bool VideoDecoder::submit(std::vector<uint8_t>&& data, bool, int64_t) {
+    std::lock_guard<std::mutex> guard(submittedMutex);
+    submittedFrames.push_back(std::move(data));
+    return true;
+}
 void VideoDecoder::stop() { running_ = false; }
 bool Audio::startPlayback(int, int) { return false; }
 bool Audio::startCapture(int, std::function<void(const int16_t*, size_t)>) { return false; }
@@ -131,6 +137,19 @@ std::vector<uint8_t> streamConfig(uint16_t width) {
     kitvr::put16(body, 60);
     kitvr::put32(body, 10000);
     return kitvr::frameMessage(kitvr::kStreamConfig, body);
+}
+
+std::vector<uint8_t> videoPacket(uint32_t frame, uint16_t index, uint8_t payload, bool key) {
+    std::vector<uint8_t> packet{kitvr::kPacketVideo,
+        static_cast<uint8_t>(key ? kitvr::kFlagKeyframe : 0), 0, 1};
+    kitvr::put32(packet, frame);
+    kitvr::put64(packet, 0);
+    kitvr::put16(packet, index);
+    kitvr::put16(packet, 2);
+    kitvr::put16(packet, 1);
+    kitvr::put16(packet, 0);
+    packet.push_back(payload);
+    return packet;
 }
 
 bool answerPings(int fd, kitvr::Session& session) {
@@ -210,7 +229,29 @@ int main() {
     if (!session.startMedia(cfg, nullptr)) return 5;
     const float head[7] = {0, 0, 0, 0, 0, 0, 1};
     session.sendTracking(1, head, {}, {});
-    if (!ready(udp, 2000) || recv(udp, buf, sizeof(buf), 0) <= 0) return 6;
+    sockaddr_in client{};
+    socklen_t clientSize = sizeof(client);
+    if (!ready(udp, 2000) || recvfrom(udp, buf, sizeof(buf), 0,
+            reinterpret_cast<sockaddr*>(&client), &clientSize) <= 0) return 6;
+    for (const auto& packet : {videoPacket(10, 0, 1, true), videoPacket(11, 0, 3, false),
+                               videoPacket(11, 1, 4, false), videoPacket(10, 1, 2, true)}) {
+        if (sendto(udp, packet.data(), packet.size(), 0,
+                   reinterpret_cast<const sockaddr*>(&client), clientSize) !=
+            static_cast<ssize_t>(packet.size())) return 41;
+    }
+    const auto videoDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool received = false;
+    while (std::chrono::steady_clock::now() < videoDeadline) {
+        {
+            std::lock_guard<std::mutex> guard(submittedMutex);
+            if (submittedFrames.size() >= 2) {
+                received = submittedFrames == std::vector<std::vector<uint8_t>>({{1, 2}, {3, 4}});
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!received) return 42;
     if (shutdown(first, SHUT_RDWR) != 0 || !waitForReady(session, false)) return 15;
     close(first);
     if (!ready(listener, 3000)) return 16;

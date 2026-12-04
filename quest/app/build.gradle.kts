@@ -67,4 +67,5 @@ android {
 dependencies {
     implementation("androidx.core:core:1.13.1")
     implementation("org.khronos.openxr:openxr_loader_for_android:1.0.34")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
 }

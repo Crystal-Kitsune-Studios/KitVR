@@ -56,6 +56,12 @@ struct KitVrApp {
     microphone_device: String,
     mouse_enabled: bool,
     avatar_tracking: bool,
+    pairing_child: Option<Child>,
+    pairing_tx: Sender<String>,
+    pairing_rx: Receiver<String>,
+    pairing_code: Option<String>,
+    paired_devices: Vec<kitvr_core::paired_devices::PairedDevice>,
+    paired_devices_error: Option<String>,
     audio_devices: Vec<String>,
     child: Option<Child>,
     log_tx: Sender<String>,
@@ -136,6 +142,7 @@ impl KitVrApp {
         cc.egui_ctx.set_style(style);
 
         let (log_tx, log_rx) = mpsc::channel();
+        let (pairing_tx, pairing_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let (update_action_tx, update_action_rx) = mpsc::channel();
         let tutorial_completed = cc
@@ -147,7 +154,7 @@ impl KitVrApp {
             .and_then(|storage| storage.get_string(SETTINGS_STORAGE_KEY))
             .and_then(|value| serde_json::from_str::<SavedSettings>(&value).ok())
             .unwrap_or_default();
-        let app = Self {
+        let mut app = Self {
             host_ip: local_ip(),
             source: settings.source,
             file_path: settings.file_path,
@@ -160,6 +167,12 @@ impl KitVrApp {
             microphone_device: settings.microphone_device,
             mouse_enabled: false,
             avatar_tracking: false,
+            pairing_child: None,
+            pairing_tx,
+            pairing_rx,
+            pairing_code: None,
+            paired_devices: Vec::new(),
+            paired_devices_error: None,
             audio_devices: Vec::new(),
             child: None,
             log_tx,
@@ -181,6 +194,7 @@ impl KitVrApp {
             theme: settings.theme,
             theme_open: false,
         };
+        app.refresh_paired_devices();
         thread::spawn(move || {
             let _ = update_tx.send(check_latest_release());
         });
@@ -194,13 +208,42 @@ impl KitVrApp {
         }
     }
 
-    fn open_mascot(&mut self) {
+    fn refresh_paired_devices(&mut self) {
+        let result = kitvr_core::paired_devices::pairing_key_path()
+            .and_then(|path| kitvr_core::paired_devices::load(&kitvr_core::paired_devices::devices_path(&path)));
+        match result {
+            Ok(devices) => {
+                self.paired_devices = devices;
+                self.paired_devices_error = None;
+            }
+            Err(error) => {
+                self.paired_devices_error = Some(format!("Could not load paired devices: {error}"));
+            }
+        }
+    }
+
+    fn open_mascot(&mut self, choose_avatar: bool) {
         let Some(executable) = find_executable("kitvr-mascot") else {
             self.status = "kitvr-mascot was not found beside KitVR Desktop or on PATH.".to_string();
             self.push_log(self.status.clone());
             return;
         };
-        match Command::new(executable).spawn() {
+        if choose_avatar {
+            if let Err(error) = UdpSocket::bind(("127.0.0.1", kitvr_proto::AVATAR_TRACKING_PORT)) {
+                self.status = if error.kind() == std::io::ErrorKind::AddrInUse {
+                    "The avatar tracking port is in use. If an avatar is open, choose one from its menu or close it first.".to_string()
+                } else {
+                    format!("Could not check the desktop avatar tracking port: {error}")
+                };
+                self.push_log(self.status.clone());
+                return;
+            }
+        }
+        let mut command = Command::new(executable);
+        if choose_avatar {
+            command.arg("--choose-avatar");
+        }
+        match command.spawn() {
             Ok(mut child) => {
                 thread::spawn(move || {
                     if let Err(error) = child.wait() {
@@ -213,6 +256,43 @@ impl KitVrApp {
                 self.push_log(self.status.clone());
             }
         }
+    }
+
+    fn start_pairing(&mut self) {
+        if self.pairing_child.is_some() {
+            return;
+        }
+        let Some(executable) = find_server_executable() else {
+            self.status = "kitvr-server was not found.".to_string();
+            return;
+        };
+        (self.pairing_tx, self.pairing_rx) = mpsc::channel();
+        match Command::new(executable).arg("--pair").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    pipe_logs(stdout, self.pairing_tx.clone());
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    pipe_logs(stderr, self.pairing_tx.clone());
+                }
+                self.pairing_code = None;
+                self.pairing_child = Some(child);
+                self.status = "Starting temporary Quest pairing...".to_string();
+            }
+            Err(error) => self.status = format!("Could not start pairing: {error}"),
+        }
+    }
+
+    fn stop_pairing(&mut self) {
+        if let Some(mut child) = self.pairing_child.take() {
+            if let Err(error) = child.kill() {
+                self.push_log(format!("Could not stop pairing: {error}"));
+            }
+            if let Err(error) = child.wait() {
+                self.push_log(format!("Could not wait for pairing to stop: {error}"));
+            }
+        }
+        self.pairing_code = None;
     }
 
     fn start_server(&mut self) {
@@ -336,6 +416,29 @@ impl KitVrApp {
     }
 
     fn update_server(&mut self) {
+        while let Ok(line) = self.pairing_rx.try_recv() {
+            if self.pairing_child.is_none() {
+                continue;
+            }
+            if let Some(code) = line.strip_prefix("pairing code: ") {
+                if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+                    self.pairing_code = Some(code.to_string());
+                    self.status = "Enter the temporary code on your Quest.".to_string();
+                }
+            } else {
+                self.push_log(line);
+            }
+        }
+        let pairing_exited = self.pairing_child.as_mut().and_then(|child| match child.try_wait() {
+            Ok(status) => status.map(|s| format!("Pairing finished ({s}).")),
+            Err(error) => Some(format!("Could not check pairing: {error}")),
+        });
+        if let Some(message) = pairing_exited {
+            self.pairing_child = None;
+            self.pairing_code = None;
+            self.status = message;
+            self.refresh_paired_devices();
+        }
         while let Ok(line) = self.log_rx.try_recv() {
             if line.starts_with("listening: control TCP ") {
                 self.status = format!("Server running. Enter {} in the Quest app.", self.host_ip);
@@ -930,11 +1033,84 @@ impl KitVrApp {
                 });
 
                 if ui.button("Open desktop avatar").clicked() {
-                    self.open_mascot();
+                    self.open_mascot(false);
+                }
+                if ui.button("Choose avatar...").clicked() {
+                    self.open_mascot(true);
                 }
                 ui.label(RichText::new(
-                    "Drop a permitted VRM file onto the avatar window. VRChat-only avatars cannot be imported directly."
+                    "Choose or drop a permitted VRM file. VRChat-only avatars cannot be imported directly."
                 ).size(11.5).color(p.muted));
+                if self.pairing_child.is_some() {
+                    if let Some(code) = &self.pairing_code {
+                        ui.label(RichText::new(format!("Quest pairing code: {code}")).size(19.0).strong().color(p.text));
+                        ui.label(RichText::new("Expires after 2 minutes or 5 attempts.").size(11.5).color(p.muted));
+                    }
+                    if ui.button("Cancel pairing").clicked() {
+                        self.stop_pairing();
+                    }
+                } else if ui.button("Pair a Quest").clicked() {
+                    self.start_pairing();
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    section_label(ui, "Paired devices");
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_paired_devices();
+                    }
+                });
+                let revoke_id = egui::Id::new("confirm_device_revocation");
+                let mut revoke = ui.ctx().data_mut(|data| data.get_temp::<Option<String>>(revoke_id).flatten());
+                if ui.button("Revoke legacy shared-key access").clicked() {
+                    revoke = Some(String::new());
+                }
+                if let Some(error) = &self.paired_devices_error {
+                    ui.label(RichText::new(error).size(11.5).color(RED_TEXT));
+                } else if self.paired_devices.is_empty() {
+                    ui.label(RichText::new("No devices recorded yet. Older pairings must be paired again to appear.")
+                        .size(11.5).color(p.muted));
+                } else {
+                    for device in &self.paired_devices {
+                        ui.label(RichText::new(&device.name).strong().color(p.text));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&device.uuid).monospace().size(11.5).color(p.muted));
+                            if ui.small_button("Copy UUID").clicked() {
+                                ui.output_mut(|output| output.copied_text = device.uuid.clone());
+                            }
+                            if ui.small_button("Revoke").clicked() {
+                                revoke = Some(device.uuid.clone());
+                            }
+                        });
+                    }
+                }
+                if let Some(target) = revoke.clone() {
+                    let name = self.paired_devices.iter().find(|d| d.uuid == target)
+                        .map(|d| d.name.as_str()).unwrap_or("legacy shared-key access");
+                    ui.label(RichText::new(format!("Revoke {name}?")).strong().color(p.text));
+                    ui.label(RichText::new(
+                        "Revoking also invalidates the old shared key. Older shared-key clients must pair again; other individually paired devices remain authorized."
+                    ).size(11.5).color(RED_TEXT));
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm revoke").clicked() {
+                            self.stop_pairing();
+                            let result = kitvr_core::paired_devices::pairing_key_path().and_then(|path| {
+                                kitvr_core::paired_devices::revoke(&path, if target.is_empty() { None } else { Some(&target) })
+                            });
+                            match result {
+                                Ok(()) => {
+                                    self.status = "Access revoked. Older shared-key clients must pair again.".into();
+                                    self.refresh_paired_devices();
+                                }
+                                Err(error) => self.paired_devices_error = Some(format!("Revocation failed (the shared key may have been rotated): {error}")),
+                            }
+                            revoke = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            revoke = None;
+                        }
+                    });
+                }
+                ui.ctx().data_mut(|data| data.insert_temp(revoke_id, revoke));
                 ui.add_space(8.0);
                 ui.label(RichText::new(
                     "Quest connections require the pairing key and use authenticated encryption. Keep the key private."
@@ -1320,6 +1496,7 @@ fn step_row(ui: &mut egui::Ui, number: u8, text: &str) {
 }
 impl Drop for KitVrApp {
     fn drop(&mut self) {
+        self.stop_pairing();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1567,6 +1744,7 @@ mod tests {
 
     fn test_app() -> KitVrApp {
         let (log_tx, log_rx) = mpsc::channel();
+        let (pairing_tx, pairing_rx) = mpsc::channel();
         let (_, update_rx) = mpsc::channel();
         let (update_action_tx, update_action_rx) = mpsc::channel();
         let settings = SavedSettings::default();
@@ -1583,6 +1761,12 @@ mod tests {
             microphone_device: settings.microphone_device,
             mouse_enabled: false,
             avatar_tracking: false,
+            pairing_child: None,
+            pairing_tx,
+            pairing_rx,
+            pairing_code: None,
+            paired_devices: Vec::new(),
+            paired_devices_error: None,
             audio_devices: Vec::new(),
             child: None,
             log_tx,

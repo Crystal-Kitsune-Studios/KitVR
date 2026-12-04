@@ -25,10 +25,22 @@ Android app (Java launcher and C++ via the NDK) using OpenXR. One APK for Quest 
   Optional waiting music plays quietly and fades out when that frame renders. Turn it off with
   **Music while connecting** in the launcher.
 
-The PC and Quest must use the same 64-character pairing key. The server prints the key when it is
-created; `kitvr-server --show-pairing-key` displays it again. Enter it in the launcher's **Pairing
-key from KitVR Desktop** field. The key is saved in app-private preferences on the Quest; treat it
-as a secret.
+Choose **Pair a Quest** in KitVR Desktop, select the PC on the Quest, and enter the six-digit
+code. The code expires after two minutes or five attempts. Pairing securely transfers a fresh
+per-pairing key, which the Quest stores in app-private preferences for future connections.
+TCP 9947 must be reachable during pairing. For older clients, the 64-character key from
+`kitvr-server --show-pairing-key` is still accepted; keep both the key and temporary code private.
+The updated app supplies its model and an app-generated UUID during pairing for the desktop's
+paired-device list. Existing shared-key pairings continue to work until legacy access is revoked.
+Revoking any device also rotates the old shared key, requiring all shared-key clients to pair again.
+The UUID is reset if the app's data is cleared.
+
+Enable **Immersive curved desktop** in the Quest launcher for a world-anchored 180-degree
+curved screen on mono desktop streams. The existing screen remains the default and is used
+for side-by-side SteamVR streams. The curved mode requires the runtime's OpenXR cylinder-layer
+extension; if unavailable, KitVR reports the fallback to the flat screen. The PC desktop and
+its taskbar avatar are still a single flat video image on that curved surface, not separately
+depth-rendered objects. Keep the headset inside your safe play area when moving.
 
 If the headset session stops and resumes, the client reconnects the authenticated control channel so
 the server can learn the new UDP media address. An unresponsive control connection is retried after five
@@ -78,7 +90,9 @@ The application id is `com.crystalkitsune.kitvr`. Change it in `app/build.gradle
 1. Enable developer mode on the headset and connect adb (`adb connect <quest-ip>:5555`).
 2. Install: `adb install -r app/build/outputs/apk/debug/app-debug.apk`
 3. Start streaming in KitVR Desktop on the PC, then launch KitVR from the Quest library.
-  Select **Find PCs** or enter the PC address, enter the pairing key, and select **Connect**.
+  Select **Find PCs** or enter the PC address, enter the temporary pairing code, and select **Connect**.
+  If the PC has both Ethernet and Wi-Fi, discovery lists its usable addresses; choose an address
+  reachable from the Quest. Discovered addresses for the same PC share their saved pairing key.
   For direct native debugging, include the Quest VR intent and both required extras:
   `adb shell am start -a android.intent.action.MAIN -c com.oculus.intent.category.VR -n com.crystalkitsune.kitvr/.KitVrActivity --es host 192.168.1.50 --es pairing_key PAIRING_KEY`
 4. Logs: `adb logcat -s kitvr`

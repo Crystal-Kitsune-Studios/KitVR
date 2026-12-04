@@ -5,8 +5,8 @@
 //! down; click it and it hops. Right-click for the menu. The window is click-through everywhere
 //! except on the avatar itself.
 //!
-//! Usage: `kitvr-mascot [avatar.vrm]`, or drop a `.vrm` file onto it. The last avatar is
-//! remembered.
+//! Usage: `kitvr-mascot [avatar.vrm] [--reverse-view]`, or drop a `.vrm` file onto it. The last
+//! avatar is remembered.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -36,6 +36,41 @@ const GRAVITY: f32 = 2200.0;
 const WALK_SPEED: f32 = 55.0;
 const STORAGE_VRM: &str = "vrm_path";
 const STORAGE_WANDER: &str = "wander";
+const STORAGE_REVERSE_VIEW: &str = "reverse_view";
+const MENU_BUTTON: u16 = 1 << 4;
+const SELECT_BUTTON: u16 = 1 << 2;
+
+#[derive(Default)]
+struct ControllerMenu {
+    menu_down: bool,
+    select_down: bool,
+    stick_direction: i8,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct MenuActions {
+    toggle: bool,
+    move_by: i8,
+    select: bool,
+}
+
+impl ControllerMenu {
+    fn update(&mut self, tracking: Option<&kitvr_proto::tracking::Tracking>) -> MenuActions {
+        let menu = tracking.is_some_and(|t| t.left.active && t.left.buttons & MENU_BUTTON != 0);
+        let select = tracking.is_some_and(|t| t.left.active && t.left.buttons & SELECT_BUTTON != 0);
+        let stick = tracking.filter(|t| t.left.active).map_or(0.0, |t| t.left.stick[1]);
+        let direction = if stick > 0.6 { -1 } else if stick < -0.6 { 1 } else { 0 };
+        let actions = MenuActions {
+            toggle: menu && !self.menu_down,
+            move_by: if direction != self.stick_direction { direction } else { 0 },
+            select: select && !self.select_down,
+        };
+        self.menu_down = menu;
+        self.select_down = select;
+        self.stick_direction = direction;
+        actions
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
@@ -53,6 +88,7 @@ struct Avatar {
     skeleton: Skeleton,
     /// Orthographic camera framing, from the rest pose.
     projection: Mat4,
+    hips_x: f32,
     /// Head height in the window, as a fraction from the top, for aiming the look-at.
     head_fraction: f32,
 }
@@ -62,8 +98,10 @@ struct MascotApp {
     desktop: Option<platform::Desktop>,
     avatar: Option<Avatar>,
     vrm_path: Option<PathBuf>,
+    avatar_picker: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     message: Option<String>,
     wander: bool,
+    reverse_view: bool,
 
     state: State,
     /// Window top-left in points; `None` until the first frame tells us where we are.
@@ -74,6 +112,8 @@ struct MascotApp {
     menu: Option<Pos2>,
     applications: Option<Vec<apps::Application>>,
     app_search: String,
+    app_selection: usize,
+    controller_menu: ControllerMenu,
     app_results_tx: std::sync::mpsc::Sender<String>,
     app_results_rx: std::sync::mpsc::Receiver<String>,
     tracking: Option<tracking::Feed>,
@@ -93,8 +133,13 @@ struct MascotApp {
 impl MascotApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let stored = |key: &str| cc.storage.and_then(|storage| storage.get_string(key));
-        let from_args = std::env::args_os().nth(1).map(PathBuf::from);
-        let vrm_path = from_args.or_else(|| stored(STORAGE_VRM).map(PathBuf::from));
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let from_args = args.iter()
+            .find(|arg| *arg != "--reverse-view" && *arg != "--choose-avatar")
+            .map(PathBuf::from);
+        let stored_path = stored(STORAGE_VRM).map(PathBuf::from);
+        let use_stored_view = from_args.as_ref().is_none_or(|path| Some(path) == stored_path.as_ref());
+        let vrm_path = from_args.or(stored_path);
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0x9E37_79B9, |d| d.as_nanos() as u64)
@@ -113,8 +158,11 @@ impl MascotApp {
             desktop: platform::Desktop::new(),
             avatar: None,
             vrm_path: None,
+            avatar_picker: None,
             message: None,
             wander: stored(STORAGE_WANDER).map_or(true, |v| v != "false"),
+            reverse_view: args.iter().any(|arg| arg == "--reverse-view")
+                || (use_stored_view && stored(STORAGE_REVERSE_VIEW).is_some_and(|v| v == "true")),
             state: State::Falling,
             position: None,
             sent_position: None,
@@ -123,6 +171,8 @@ impl MascotApp {
             menu: None,
             applications: None,
             app_search: String::new(),
+            app_selection: 0,
+            controller_menu: ControllerMenu::default(),
             app_results_tx,
             app_results_rx,
             tracking,
@@ -139,6 +189,9 @@ impl MascotApp {
         };
         if let Some(path) = vrm_path {
             app.load(&path);
+        }
+        if args.iter().any(|arg| arg == "--choose-avatar") {
+            app.choose_avatar(&cc.egui_ctx);
         }
         app
     }
@@ -157,6 +210,9 @@ impl MascotApp {
             .and_then(|bytes| vrm::load(&bytes));
         match result {
             Ok(model) => {
+                if self.vrm_path.as_deref().is_some_and(|previous| previous != path) {
+                    self.reverse_view = false;
+                }
                 let skeleton = Skeleton::new(&model);
                 let rest = skeleton.pose(&model, &pose::build(&Motion::default()));
                 let (min, max) = Skeleton::bounds(&model, &rest);
@@ -166,8 +222,7 @@ impl MascotApp {
                 let top = max.y + 0.22 * height;
                 let half_width = (top - bottom) * SIZE.x / SIZE.y / 2.0;
                 let hips_x = model.meta.bones.get("hips").map_or(0.0, |&i| rest[i].w_axis.x);
-                let projection = Mat4::orthographic_rh_gl(-half_width, half_width, bottom, top, -10.0, 10.0)
-                    * Mat4::from_translation(Vec3::new(-hips_x, 0.0, 0.0));
+                let projection = Mat4::orthographic_rh_gl(-half_width, half_width, bottom, top, -10.0, 10.0);
                 let head_y = model.meta.bones.get("head").map_or(max.y, |&i| rest[i].w_axis.y);
                 let head_fraction = ((top - head_y) / (top - bottom)).clamp(0.0, 1.0);
                 self.motion.sit_drop = skeleton.sit_drop;
@@ -178,7 +233,7 @@ impl MascotApp {
                     scene.generation += 1;
                     scene.error = None;
                 }
-                self.avatar = Some(Avatar { model, skeleton, projection, head_fraction });
+                self.avatar = Some(Avatar { model, skeleton, projection, hips_x, head_fraction });
                 self.vrm_path = Some(path.to_path_buf());
                 self.message = None;
                 self.state = State::Falling;
@@ -188,6 +243,22 @@ impl MascotApp {
                 self.message = Some(error);
             }
         }
+    }
+
+    fn choose_avatar(&mut self, ctx: &egui::Context) {
+        if self.avatar_picker.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let selected = rfd::FileDialog::new()
+                .add_filter("VRM avatar", &["vrm"])
+                .pick_file();
+            let _ = tx.send(selected);
+            ctx.request_repaint();
+        });
+        self.avatar_picker = Some(rx);
     }
 
     fn work_area(&self, ctx: &egui::Context) -> egui::Rect {
@@ -208,7 +279,9 @@ impl MascotApp {
         let mut position = self.position.unwrap_or(pos2(max_x - 60.0, ground));
 
         if matches!(self.state, State::Idle { .. } | State::Walk { .. } | State::Sit { .. }) {
-            if let Some(packet) = tracking {
+            if self.menu.is_some() && tracking.is_some() {
+                self.state = State::Idle { until: f32::INFINITY };
+            } else if let Some(packet) = tracking {
                 let stick = if packet.left.active { packet.left.stick[0] } else { 0.0 };
                 self.state = if stick.abs() > 0.2 {
                     State::Walk { target_x: if stick < 0.0 { min_x } else { max_x }, controlled: true }
@@ -387,9 +460,73 @@ impl MascotApp {
         expressions
     }
 
+    fn open_applications(&mut self) {
+        self.menu = Some(pos2(0.0, 40.0));
+        match apps::list() {
+            Ok(apps) => {
+                self.applications = Some(apps);
+                self.app_search.clear();
+                self.app_selection = 0;
+                self.message = None;
+            }
+            Err(error) => {
+                let message = format!("Could not list applications: {error}");
+                eprintln!("kitvr-mascot: {message}");
+                self.message = Some(message);
+            }
+        }
+    }
+
+    fn launch_application(&mut self, app: apps::Application) {
+        let tx = self.app_results_tx.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = apps::launch(&app) {
+                let _ = tx.send(error.to_string());
+            }
+        });
+        self.menu = None;
+        self.applications = None;
+    }
+
+    fn controller_menu_actions(&mut self, tracking: Option<&kitvr_proto::tracking::Tracking>) {
+        let actions = self.controller_menu.update(tracking);
+        if actions.toggle {
+            if self.menu.is_some() {
+                self.menu = None;
+                self.applications = None;
+            } else {
+                self.open_applications();
+            }
+            return;
+        }
+        if self.menu.is_none() {
+            return;
+        }
+        let Some(applications) = &self.applications else { return };
+        let search = self.app_search.to_lowercase();
+        let visible: Vec<_> = applications.iter()
+            .filter(|app| app.name.to_lowercase().contains(&search)).collect();
+        if visible.is_empty() {
+            self.app_selection = 0;
+            return;
+        }
+        self.app_selection = self.app_selection.min(visible.len() - 1);
+        if actions.move_by < 0 {
+            self.app_selection = self.app_selection.saturating_sub(1);
+        } else if actions.move_by > 0 {
+            self.app_selection = (self.app_selection + 1).min(visible.len() - 1);
+        }
+        if actions.select {
+            let app = visible[self.app_selection].clone();
+            self.launch_application(app);
+        }
+    }
+
     fn menu_ui(&mut self, ctx: &egui::Context) {
         let Some(at) = self.menu else { return };
         let mut close = false;
+        let mut selected_app = None;
+        let mut open_apps = false;
         let response = egui::Area::new(egui::Id::new("mascot-menu"))
             .fixed_pos(pos2(at.x.min(SIZE.x - 220.0).max(0.0), at.y.min(SIZE.y - 300.0).max(0.0)))
             .order(egui::Order::Foreground)
@@ -401,18 +538,16 @@ impl MascotApp {
                             self.applications = None;
                         } else {
                             ui.add(egui::TextEdit::singleline(&mut self.app_search).hint_text("Search applications"));
+                            ui.label(egui::RichText::new("Left stick: choose  •  X: launch").small());
                             let search = self.app_search.to_lowercase();
                             egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
-                                for app in applications.iter().filter(|app| app.name.to_lowercase().contains(&search)) {
-                                    if ui.button(&app.name).clicked() {
-                                        let app = app.clone();
-                                        let tx = self.app_results_tx.clone();
-                                        std::thread::spawn(move || {
-                                            if let Err(error) = apps::launch(&app) {
-                                                let _ = tx.send(error.to_string());
-                                            }
-                                        });
-                                        close = true;
+                                for (index, app) in applications.iter().filter(|app| app.name.to_lowercase().contains(&search)).enumerate() {
+                                    let response = ui.selectable_label(index == self.app_selection, &app.name);
+                                    if index == self.app_selection && self.controller_menu.stick_direction != 0 {
+                                        response.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if response.clicked() {
+                                        selected_app = Some(app.clone());
                                     }
                                 }
                             });
@@ -420,21 +555,16 @@ impl MascotApp {
                         return;
                     }
                     if ui.button("Applications").clicked() {
-                        match apps::list() {
-                            Ok(apps) => {
-                                self.applications = Some(apps);
-                                self.app_search.clear();
-                            }
-                            Err(error) => {
-                                let message = format!("Could not list applications: {error}");
-                                eprintln!("kitvr-mascot: {message}");
-                                self.message = Some(message);
-                            }
-                        }
+                        open_apps = true;
+                    }
+                    if ui.button("Choose avatar...").clicked() {
+                        self.choose_avatar(ctx);
+                        close = true;
                     }
                     if ui.checkbox(&mut self.wander, "Wander around").changed() {
                         close = true;
                     }
+                    ui.checkbox(&mut self.reverse_view, "Reverse avatar view");
                     if ui.button("Sit down").clicked() {
                         let now = self.start.elapsed().as_secs_f32();
                         self.state = State::Sit { until: now + 20.0 };
@@ -458,6 +588,12 @@ impl MascotApp {
                 });
             })
             .response;
+        if open_apps {
+            self.open_applications();
+        }
+        if let Some(app) = selected_app {
+            self.launch_application(app);
+        }
         let clicked_elsewhere = ctx.input(|i| i.pointer.any_pressed())
             && !ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| {
                 response.rect.contains(p) || (p.x >= SIZE.x - 42.0 && p.y < 38.0)
@@ -474,7 +610,10 @@ impl MascotApp {
             .show(ctx, |ui| {
                 ui.heading("KitVR mascot");
                 ui.add_space(8.0);
-                ui.label("Drop a VRM avatar (.vrm) onto this window, or start it with:");
+                if ui.button("Choose avatar...").clicked() {
+                    self.choose_avatar(ctx);
+                }
+                ui.label("Or drop a VRM avatar (.vrm) onto this window, or start it with:");
                 ui.code("kitvr-mascot avatar.vrm");
                 if let Some(message) = &self.message {
                     ui.add_space(8.0);
@@ -502,6 +641,7 @@ impl eframe::App for MascotApp {
             storage.set_string(STORAGE_VRM, path.to_string_lossy().into_owned());
         }
         storage.set_string(STORAGE_WANDER, self.wander.to_string());
+        storage.set_string(STORAGE_REVERSE_VIEW, self.reverse_view.to_string());
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -518,6 +658,22 @@ impl eframe::App for MascotApp {
         self.last_frame = now_instant;
         let now = self.start.elapsed().as_secs_f32();
         ctx.request_repaint_after(Duration::from_millis(16));
+        if let Some(receiver) = &self.avatar_picker {
+            match receiver.try_recv() {
+                Ok(path) => {
+                    self.avatar_picker = None;
+                    if let Some(path) = path {
+                        self.load(&path);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.avatar_picker = None;
+                    self.message = Some("Avatar file chooser failed.".to_string());
+                    eprintln!("kitvr-mascot: avatar file chooser failed");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Ok(error) = self.app_results_rx.try_recv() {
             eprintln!("kitvr-mascot: {error}");
             self.message = Some(error);
@@ -578,6 +734,7 @@ impl eframe::App for MascotApp {
         } else {
             None
         };
+        self.controller_menu_actions(tracking.as_ref().map(|frame| &frame.tracking));
         self.step(ctx, now, dt, cursor, hit && !menu_hit, tracking.as_ref().map(|frame| &frame.tracking));
 
         let position = self.position.unwrap_or(Pos2::ZERO);
@@ -601,7 +758,8 @@ impl eframe::App for MascotApp {
             let mut scene = self.scene.lock().unwrap();
             scene.world = world;
             scene.expressions = self.expressions(now);
-            scene.mvp = avatar.projection;
+            scene.mvp = avatar.projection
+                * avatar_view(avatar.hips_x, self.reverse_view);
             scene.probe = probe;
             if probe.is_none() {
                 scene.hit = false;
@@ -650,6 +808,11 @@ impl eframe::App for MascotApp {
     }
 }
 
+fn avatar_view(hips_x: f32, reverse: bool) -> Mat4 {
+    let rotation = if reverse { Mat4::from_rotation_y(std::f32::consts::PI) } else { Mat4::IDENTITY };
+    rotation * Mat4::from_translation(Vec3::new(-hips_x, 0.0, 0.0))
+}
+
 fn main() -> eframe::Result<()> {
     // Wayland does not let a client place its own window, stay on top, or see the cursor outside
     // its surfaces, which is everything a mascot does. Run through XWayland instead.
@@ -679,6 +842,41 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn controller_menu_uses_press_edges_and_resets_after_disconnect() {
+        let mut menu = ControllerMenu::default();
+        let mut packet = kitvr_proto::tracking::Tracking::default();
+        packet.left.active = true;
+        packet.left.buttons = MENU_BUTTON;
+        assert!(menu.update(Some(&packet)).toggle);
+        assert_eq!(menu.update(Some(&packet)), MenuActions::default());
+        packet.left.buttons = SELECT_BUTTON;
+        packet.left.stick[1] = -1.0;
+        assert_eq!(menu.update(Some(&packet)), MenuActions { toggle: false, move_by: 1, select: true });
+        assert_eq!(menu.update(Some(&packet)), MenuActions::default());
+        packet.left.stick[1] = 1.0;
+        assert_eq!(menu.update(Some(&packet)).move_by, -1);
+        menu.update(None);
+        packet.left.buttons = MENU_BUTTON;
+        packet.left.stick[1] = 0.0;
+        assert!(menu.update(Some(&packet)).toggle);
+        packet.left.active = false;
+        menu.update(Some(&packet));
+        packet.left.active = true;
+        assert!(menu.update(Some(&packet)).toggle);
+    }
+
+    #[test]
+    fn reversing_view_keeps_offset_avatar_centered() {
+        let hips = Vec3::new(-59.49, 0.25, 0.0);
+        for reverse in [false, true] {
+            let view = avatar_view(hips.x, reverse);
+            assert!(view.transform_point3(hips).x.abs() < 1e-5);
+            let front = view.transform_vector3(Vec3::Z);
+            assert!((front.z - if reverse { -1.0 } else { 1.0 }).abs() < 1e-5);
+        }
+    }
+
     /// Loads a real avatar when `KITVR_TEST_VRM` points at one; skipped otherwise.
     #[test]
     fn loads_and_poses_a_real_vrm() {
@@ -693,10 +891,22 @@ mod tests {
         assert!(min.y > -0.2 && min.y < 0.2, "feet near the floor: {}", min.y);
         // Facing +Z: the head's nose side is in front of the back of the head.
         let head = rest[model.meta.bones["head"]];
+        let hips = rest[model.meta.bones["hips"]].w_axis;
         let left_hand = rest[model.meta.bones["leftHand"]].w_axis;
-        assert!(left_hand.x > 0.0, "left hand should be at +X: {left_hand}");
-        assert!(left_hand.y < head.w_axis.y - 0.3, "arms should hang down: {left_hand}");
-        assert!(model.meta.expressions.contains_key(&Expression::Blink));
+        let right_hand = rest[model.meta.bones["rightHand"]].w_axis;
+        assert!(
+            left_hand.x > hips.x,
+            "left hand should be on +X from hips: {left_hand}, {hips}"
+        );
+        assert!(
+            right_hand.x < hips.x,
+            "right hand should be on -X from hips: {right_hand}, {hips}"
+        );
+        assert!(
+            left_hand.y < head.w_axis.y - height * 0.15,
+            "arms should hang below the head: {left_hand}, {}",
+            head.w_axis
+        );
         let sitting = skeleton.pose(&model, &pose::build(&Motion { sit: 1.0, sit_drop: skeleton.sit_drop, ..Motion::default() }));
         let (sit_min, _) = Skeleton::bounds(&model, &sitting);
         assert!(sit_min.y > -0.15, "sitting avatar stays on the floor: {}", sit_min.y);

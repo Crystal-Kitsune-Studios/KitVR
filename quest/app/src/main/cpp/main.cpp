@@ -20,11 +20,17 @@
 #include <cstring>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <string>
 #include <vector>
 
 #include "body_tracker.h"
+#include "desktop_surface.h"
+#include "hub/hub.h"
+#include "hub/scene.h"
+#include "hub/settings.h"
 #include "log.h"
 #include "session.h"
 #include "hand_input.h"
@@ -122,6 +128,33 @@ struct AppState {
 
     PFN_xrCreateSwapchainAndroidSurfaceKHR createSurfaceSwapchain = nullptr;
     bool hasFbSurfaceCreate = false;
+    bool curvedDesktopRequested = false;
+    bool hasCylinderLayer = false;
+    bool hasPassthrough = false;
+    bool wantsPassthrough = false;
+    XrPassthroughFB passthrough = XR_NULL_HANDLE;
+    XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
+    PFN_xrCreatePassthroughFB createPassthrough = nullptr;
+    PFN_xrDestroyPassthroughFB destroyPassthrough = nullptr;
+    PFN_xrCreatePassthroughLayerFB createPassthroughLayer = nullptr;
+    PFN_xrDestroyPassthroughLayerFB destroyPassthroughLayer = nullptr;
+    bool hubEnabled = false;
+    bool hubStreamActive = false;
+    bool hubDayCycle = true;
+    time_t hubClockMinute = -1;
+    float hubDaylight = 1.0f;
+    bool theaterMode = false;
+    bool hubBackDown = false;
+    bool hubReturnPending = false;
+    bool hubSuppressHeldInput = false;
+    int hubReleaseHand = -1;
+    bool hubRayValid = false;
+    kitvr::hub::Ray hubRay{};
+    kitvr::hub::Vec3 hubOffset{};
+    kitvr::hub::Settings hubSettings{};
+    XrTime hubLastFrameTime = 0;
+    kitvr::hub::ModeManager hubModes{kitvr::hub::Registry::instance()};
+    kitvr::hub::Scene hubScene;
 
     EGLDisplay eglDisplay = EGL_NO_DISPLAY;
     EGLConfig eglConfig = nullptr;
@@ -222,6 +255,59 @@ void fadeWaitingMusic(android_app* app) {
     env->DeleteLocalRef(activityClass);
 }
 
+void showCurvedDesktopUnavailable(android_app* app) {
+    JNIEnv* env = nullptr;
+    if (app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        LOGE("Could not notify the user that curved desktop is unavailable");
+        return;
+    }
+    jclass cls = env->GetObjectClass(app->activity->clazz);
+    jmethodID method = cls ? env->GetMethodID(cls, "showCurvedDesktopUnavailable", "()V") : nullptr;
+    if (method) env->CallVoidMethod(app->activity->clazz, method);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    if (!method) LOGE("Could not find curved desktop notification method");
+    if (cls) env->DeleteLocalRef(cls);
+}
+
+void callHubAction(android_app* app, const char* name) {
+    JNIEnv* env = nullptr;
+    if (app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        LOGE("Cannot attach to invoke Hub action %s", name);
+        return;
+    }
+    jclass cls = env->GetObjectClass(app->activity->clazz);
+    jmethodID method = cls ? env->GetMethodID(cls, name, "()V") : nullptr;
+    if (method) env->CallVoidMethod(app->activity->clazz, method);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    if (!method) LOGE("Missing Hub action %s", name);
+    if (cls) env->DeleteLocalRef(cls);
+}
+
+void saveHubSettings(android_app* app, const kitvr::hub::Settings& settings) {
+    JNIEnv* env = nullptr;
+    if (app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        LOGE("Cannot attach to persist Hub settings");
+        return;
+    }
+    jclass cls = env->GetObjectClass(app->activity->clazz);
+    jmethodID method = cls ? env->GetMethodID(cls, "applyHubSettings", "(ZZZI)V") : nullptr;
+    if (method) env->CallVoidMethod(app->activity->clazz, method, static_cast<jboolean>(settings.dayCycle),
+                                    static_cast<jboolean>(settings.bootDesktop),
+                                    static_cast<jboolean>(settings.muted), static_cast<jint>(settings.volume));
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    if (!method) LOGE("Missing Hub settings persistence method");
+    if (cls) env->DeleteLocalRef(cls);
+}
+
 // ---------------------------------------------------------------- microphone permission
 
 constexpr const char* kMicPermission = "android.permission.RECORD_AUDIO";
@@ -296,6 +382,14 @@ bool createInstance(AppState& S) {
         exts.push_back(XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME);
         S.hasFbSurfaceCreate = true;
     }
+    if ((S.curvedDesktopRequested || S.hubEnabled) && has(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) {
+        exts.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+        S.hasCylinderLayer = true;
+    }
+    if (S.hubEnabled && has(XR_FB_PASSTHROUGH_EXTENSION_NAME)) {
+        exts.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+        S.hasPassthrough = true;
+    }
     const bool handTrackingAvailable = has(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
     S.hasHandTracking = handTrackingAvailable;
     if (handTrackingAvailable) exts.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
@@ -363,6 +457,24 @@ bool createInstance(AppState& S) {
     XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};
     si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     CHECK(xrGetSystem(S.instance, &si, &S.systemId));
+    if (S.hasPassthrough) {
+        XrSystemPassthroughPropertiesFB passthroughProperties{XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB};
+        XrSystemProperties systemProperties{XR_TYPE_SYSTEM_PROPERTIES};
+        systemProperties.next = &passthroughProperties;
+        if (XR_FAILED(xrGetSystemProperties(S.instance, S.systemId, &systemProperties)) ||
+            !passthroughProperties.supportsPassthrough ||
+            XR_FAILED(xrGetInstanceProcAddr(S.instance, "xrCreatePassthroughFB",
+                      reinterpret_cast<PFN_xrVoidFunction*>(&S.createPassthrough))) ||
+            XR_FAILED(xrGetInstanceProcAddr(S.instance, "xrDestroyPassthroughFB",
+                      reinterpret_cast<PFN_xrVoidFunction*>(&S.destroyPassthrough))) ||
+            XR_FAILED(xrGetInstanceProcAddr(S.instance, "xrCreatePassthroughLayerFB",
+                      reinterpret_cast<PFN_xrVoidFunction*>(&S.createPassthroughLayer))) ||
+            XR_FAILED(xrGetInstanceProcAddr(S.instance, "xrDestroyPassthroughLayerFB",
+                      reinterpret_cast<PFN_xrVoidFunction*>(&S.destroyPassthroughLayer)))) {
+            S.hasPassthrough = false;
+            LOGW("Passthrough is not available on this headset");
+        }
+    }
 
     CHECK(xrGetInstanceProcAddr(S.instance, "xrCreateSwapchainAndroidSurfaceKHR",
                                 reinterpret_cast<PFN_xrVoidFunction*>(&S.createSurfaceSwapchain)));
@@ -614,7 +726,7 @@ bool actionBoolean(AppState& S, XrAction action, XrPath hand) {
            state.isActive && state.currentState;
 }
 
-kitvr::TrackingHand readControllerHand(AppState& S, size_t index, XrTime displayTime) {
+kitvr::TrackingHand readControllerHand(AppState& S, size_t index, XrTime displayTime, XrSpace baseSpace) {
     kitvr::TrackingHand hand{};
     const XrPath path = S.handPaths[index];
     const auto& actions = S.handActions[index];
@@ -627,7 +739,7 @@ kitvr::TrackingHand readControllerHand(AppState& S, size_t index, XrTime display
         XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
         const XrSpaceLocationFlags required = XR_SPACE_LOCATION_POSITION_VALID_BIT |
                                               XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-        if (XR_SUCCEEDED(xrLocateSpace(S.handSpaces[index], S.trackingSpace, displayTime, &location)) &&
+        if (XR_SUCCEEDED(xrLocateSpace(S.handSpaces[index], baseSpace, displayTime, &location)) &&
             (location.locationFlags & required) == required) {
             hand.active = true;
             hand.pose[0] = location.pose.position.x;
@@ -684,7 +796,7 @@ kitvr::TrackingHand readControllerHand(AppState& S, size_t index, XrTime display
     return hand;
 }
 
-kitvr::TrackingHand readTrackedHand(AppState& S, size_t index, XrTime displayTime) {
+kitvr::TrackingHand readTrackedHand(AppState& S, size_t index, XrTime displayTime, XrSpace baseSpace) {
     kitvr::TrackingHand hand{};
     if (S.hasHandTracking && S.handTrackers[index] != XR_NULL_HANDLE) {
         std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> joints{};
@@ -692,7 +804,7 @@ kitvr::TrackingHand readTrackedHand(AppState& S, size_t index, XrTime displayTim
         locations.jointCount = static_cast<uint32_t>(joints.size());
         locations.jointLocations = joints.data();
         XrHandJointsLocateInfoEXT locate{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
-        locate.baseSpace = S.trackingSpace;
+        locate.baseSpace = baseSpace;
         locate.time = displayTime;
         if (XR_SUCCEEDED(S.locateHandJoints(S.handTrackers[index], &locate, &locations)) &&
             locations.isActive) {
@@ -820,6 +932,42 @@ void teardownVideo(AppState& S) {
     }
 }
 
+void destroyPassthrough(AppState& S) {
+    if (S.passthroughLayer != XR_NULL_HANDLE) {
+        const XrResult result = S.destroyPassthroughLayer(S.passthroughLayer);
+        if (XR_FAILED(result)) LOGW("Cannot destroy passthrough layer: %d", static_cast<int>(result));
+        S.passthroughLayer = XR_NULL_HANDLE;
+    }
+    if (S.passthrough != XR_NULL_HANDLE) {
+        const XrResult result = S.destroyPassthrough(S.passthrough);
+        if (XR_FAILED(result)) LOGW("Cannot destroy passthrough: %d", static_cast<int>(result));
+        S.passthrough = XR_NULL_HANDLE;
+    }
+}
+
+bool startPassthrough(AppState& S) {
+    if (!S.hasPassthrough) return false;
+    if (S.passthroughLayer != XR_NULL_HANDLE) return true;
+    XrPassthroughCreateInfoFB info{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+    info.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+    XrResult result = S.createPassthrough(S.session, &info, &S.passthrough);
+    if (XR_FAILED(result)) {
+        LOGW("Cannot start passthrough: %d", static_cast<int>(result));
+        return false;
+    }
+    XrPassthroughLayerCreateInfoFB layerInfo{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+    layerInfo.passthrough = S.passthrough;
+    layerInfo.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+    layerInfo.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+    result = S.createPassthroughLayer(S.session, &layerInfo, &S.passthroughLayer);
+    if (XR_FAILED(result)) {
+        LOGW("Cannot create passthrough layer: %d", static_cast<int>(result));
+        destroyPassthrough(S);
+        return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------- events and frames
 
 const char* sessionStateName(XrSessionState state) {
@@ -855,6 +1003,7 @@ void onSessionState(AppState& S, XrSessionState newState) {
         }
         case XR_SESSION_STATE_STOPPING:
             teardownVideo(S);
+            destroyPassthrough(S);
             xrEndSession(S.session);
             S.sessionBegun = false;
             break;
@@ -880,6 +1029,12 @@ void pollXrEvents(AppState& S) {
 }
 
 void maintainVideo(AppState& S) {
+    if (S.hubEnabled && !S.hubStreamActive) {
+        if (S.videoSwapchain != XR_NULL_HANDLE || S.net.mediaRunning()) teardownVideo(S);
+        S.haveCfg = false;
+        S.lastVideoTryUs = 0;
+        return;
+    }
     const uint32_t epoch = S.net.controlEpoch();
     if (!S.net.controlReady() ||
         (S.videoSwapchain != XR_NULL_HANDLE && S.videoEpoch != epoch)) {
@@ -931,7 +1086,7 @@ void maintainVideo(AppState& S) {
 
 void maintainAudio(AppState& S) {
     S.net.tick();
-    if (!S.net.wantsMic()) return;
+    if (!S.net.mediaRunning() || !S.net.wantsMic()) return;
     uint64_t now = kitvr::nowUs();
     if (now - S.lastPermCheckUs < 1000000) return;
     S.lastPermCheckUs = now;
@@ -943,6 +1098,133 @@ void maintainAudio(AppState& S) {
     }
 }
 
+struct HubModeHost final : kitvr::hub::ModeHost {
+    explicit HubModeHost(AppState& state) : state(state) {}
+    void stream(bool theater) override {
+        state.hubStreamActive = true;
+        state.theaterMode = theater;
+        if (theater && !state.hasCylinderLayer) showCurvedDesktopUnavailable(state.app);
+    }
+    void settings() override {}
+    void scanner() override {
+        callHubAction(state.app, "showScannerUnavailable");
+        state.hubReturnPending = true;
+    }
+    void quit() override {
+        state.wantsPassthrough = true;
+        if (!startPassthrough(state)) {
+            state.wantsPassthrough = false;
+            callHubAction(state.app, "showPassthroughUnavailableAndQuit");
+        }
+    }
+    AppState& state;
+};
+
+void updateHub(AppState& S, XrTime time, bool actionsSynchronized) {
+    if (!S.hubEnabled) return;
+    const bool inHub = std::strcmp(S.hubModes.mode(), "hub") == 0;
+    const bool inSettings = std::strcmp(S.hubModes.mode(), "settings") == 0;
+    const XrSpace inputSpace = inSettings ? S.viewSpace : S.localSpace;
+    const auto hand = [&](std::size_t index) {
+        return kitvr::readPreferredHand(actionsSynchronized,
+            [&] { return readControllerHand(S, index, time, inputSpace); },
+            [&] { return readTrackedHand(S, index, time, inputSpace); });
+    };
+    const auto left = hand(0);
+    const auto right = hand(1);
+    const float dt = S.hubLastFrameTime && time > S.hubLastFrameTime
+        ? std::min(0.1f, static_cast<float>(time - S.hubLastFrameTime) / 1e9f) : 0.0f;
+    S.hubLastFrameTime = time;
+    if (inHub && !S.hubModes.transitioning()) {
+        XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+        const auto flags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        if (XR_SUCCEEDED(xrLocateSpace(S.viewSpace, S.localSpace, time, &head)) &&
+            (head.locationFlags & flags) == flags) {
+            const kitvr::hub::Vec3 position{head.pose.position.x / kitvr::hub::roomScale,
+                                            head.pose.position.y,
+                                            head.pose.position.z / kitvr::hub::roomScale};
+            if (actionsSynchronized && left.active) {
+                const auto forward = rotateVector(head.pose.orientation, {0, 0, -1});
+                kitvr::hub::move(S.hubOffset, position, {forward.x, forward.y, forward.z},
+                                 left.stickX, left.stickY, dt);
+            }
+            const float floor = kitvr::hub::floorHeight(position.x + S.hubOffset.x,
+                                                         position.z + S.hubOffset.z);
+            S.hubOffset.y += std::clamp(floor - S.hubOffset.y, -dt, dt);
+        }
+    }
+    const bool back = (right.active && (right.buttons & (1u << 3))) ||
+                      (left.active && right.active && left.trigger > 0.75f && right.trigger > 0.75f);
+    if (!inHub && back && !S.hubBackDown) S.hubModes.request("hub");
+    S.hubBackDown = back;
+
+    kitvr::hub::Ray ray{};
+    const auto* pointing = right.active ? &right : (left.active ? &left : nullptr);
+    if (pointing && (inHub || inSettings)) {
+        const XrQuaternionf grip{pointing->pose[3], pointing->pose[4], pointing->pose[5], pointing->pose[6]};
+        XrQuaternionf aim = grip;
+        XrVector3f origin{pointing->pose[0], pointing->pose[1], pointing->pose[2]};
+        if (pointing->aimActive) {
+            const auto offset = rotateVector(grip, {pointing->aimOffset[0], pointing->aimOffset[1], pointing->aimOffset[2]});
+            origin = {origin.x + offset.x, origin.y + offset.y, origin.z + offset.z};
+            const auto& q = pointing->aimOffset;
+            aim = {grip.w*q[3] + grip.x*q[6] + grip.y*q[5] - grip.z*q[4],
+                   grip.w*q[4] - grip.x*q[5] + grip.y*q[6] + grip.z*q[3],
+                   grip.w*q[5] + grip.x*q[4] - grip.y*q[3] + grip.z*q[6],
+                   grip.w*q[6] - grip.x*q[3] - grip.y*q[4] - grip.z*q[5]};
+        }
+        const auto direction = rotateVector(aim, {0, 0, -1});
+        ray = {{origin.x, origin.y, origin.z}, {direction.x, direction.y, direction.z}};
+        if (inHub) {
+            ray.origin.x = ray.origin.x / kitvr::hub::roomScale + S.hubOffset.x;
+            ray.origin.y += S.hubOffset.y;
+            ray.origin.z = ray.origin.z / kitvr::hub::roomScale + S.hubOffset.z;
+            ray.direction.x /= kitvr::hub::roomScale;
+            ray.direction.z /= kitvr::hub::roomScale;
+        }
+    }
+    S.hubRay = ray;
+    S.hubRayValid = pointing && (inHub || inSettings);
+    const bool wasTransitioning = S.hubModes.transitioning();
+    S.hubModes.point(S.hubRayValid && inHub ? &S.hubRay : nullptr,
+                     pointing && pointing->trigger > 0.5f);
+    if (!wasTransitioning && S.hubModes.transitioning() && pointing)
+        S.hubReleaseHand = pointing == &right ? 1 : 0;
+    const auto action = S.hubSettings.point(inSettings && !S.hubModes.transitioning() && S.hubRayValid
+                                                 ? &S.hubRay : nullptr,
+                                             pointing && pointing->trigger > 0.5f);
+    if (action == kitvr::hub::SettingAction::Changed) {
+        S.hubDayCycle = S.hubSettings.dayCycle;
+        saveHubSettings(S.app, S.hubSettings);
+    } else if (action == kitvr::hub::SettingAction::Pairing) {
+        callHubAction(S.app, "openHubSettings");
+    } else if (action == kitvr::hub::SettingAction::Back) {
+        S.hubModes.request("hub");
+    }
+    const char* previous = S.hubModes.mode();
+    S.hubModes.update(dt);
+    if (std::strcmp(previous, S.hubModes.mode()) != 0) {
+        LOGI("Hub mode changed: %s -> %s", previous, S.hubModes.mode());
+        if (std::strcmp(previous, "hub") == 0) S.hubSuppressHeldInput = true;
+        if (std::strcmp(S.hubModes.mode(), "hub") == 0) {
+            S.hubStreamActive = false;
+            S.wantsPassthrough = false;
+            destroyPassthrough(S);
+        }
+        callHubAction(S.app, (std::strcmp(S.hubModes.mode(), "hub") == 0 ||
+                              std::strcmp(S.hubModes.mode(), "settings") == 0)
+                                 ? "startHubAmbient" : "stopHubAmbient");
+        if (auto* mode = kitvr::hub::Registry::instance().find(S.hubModes.mode())) {
+            HubModeHost host(S);
+            mode->enter(host);
+        }
+    }
+    if (S.hubReturnPending && !S.hubModes.transitioning()) {
+        S.hubModes.request("hub");
+        S.hubReturnPending = false;
+    }
+}
+
 void renderFrame(AppState& S) {
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs{XR_TYPE_FRAME_STATE};
@@ -950,6 +1232,16 @@ void renderFrame(AppState& S) {
     XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
     if (XR_FAILED(xrBeginFrame(S.session, &bi))) return;
 
+    bool actionsSynchronized = false;
+    if (fs.shouldRender && S.hasHandActions) {
+        XrActiveActionSet activeSet{};
+        activeSet.actionSet = S.actionSet;
+        XrActionsSyncInfo syncInfo{XR_TYPE_ACTIONS_SYNC_INFO};
+        syncInfo.countActiveActionSets = 1;
+        syncInfo.activeActionSets = &activeSet;
+        actionsSynchronized = xrSyncActions(S.session, &syncInfo) == XR_SUCCESS;
+    }
+    if (fs.shouldRender) updateHub(S, fs.predictedDisplayTime, actionsSynchronized);
     if (fs.shouldRender && S.net.mediaRunning()) {
         float head[7] = {0, 0, 0, 0, 0, 0, 1};
         XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
@@ -971,22 +1263,21 @@ void renderFrame(AppState& S) {
             else LOGW("head tracking lost; suspending tracking updates");
             S.headTrackingValid = headValid;
         }
-        bool actionsSynchronized = false;
-        if (S.hasHandActions) {
-            XrActiveActionSet activeSet{};
-            activeSet.actionSet = S.actionSet;
-            XrActionsSyncInfo syncInfo{XR_TYPE_ACTIONS_SYNC_INFO};
-            syncInfo.countActiveActionSets = 1;
-            syncInfo.activeActionSets = &activeSet;
-            actionsSynchronized = xrSyncActions(S.session, &syncInfo) == XR_SUCCESS;
-        }
         const auto readHand = [&](size_t index) {
             return kitvr::readPreferredHand(actionsSynchronized,
-                [&] { return readControllerHand(S, index, fs.predictedDisplayTime); },
-                [&] { return readTrackedHand(S, index, fs.predictedDisplayTime); });
+                [&] { return readControllerHand(S, index, fs.predictedDisplayTime, S.trackingSpace); },
+                [&] { return readTrackedHand(S, index, fs.predictedDisplayTime, S.trackingSpace); });
         };
-        const auto left = readHand(0);
-        const auto right = readHand(1);
+        const auto currentLeft = readHand(0);
+        const auto currentRight = readHand(1);
+        const auto& selectingHand = S.hubReleaseHand == 0 ? currentLeft : currentRight;
+        if (S.hubSuppressHeldInput && selectingHand.active && selectingHand.trigger < 0.25f)
+            S.hubSuppressHeldInput = false;
+        const bool hubCapturesInput = S.hubEnabled &&
+            (std::strcmp(S.hubModes.mode(), "hub") == 0 ||
+             std::strcmp(S.hubModes.mode(), "settings") == 0 || S.hubModes.transitioning());
+        const auto left = hubCapturesInput || S.hubSuppressHeldInput ? kitvr::TrackingHand{} : currentLeft;
+        const auto right = hubCapturesInput || S.hubSuppressHeldInput ? kitvr::TrackingHand{} : currentRight;
         if (headValid) S.net.sendTracking(kitvr::nowUs(), head, left, right);
         const uint64_t now = kitvr::nowUs();
         if (now - S.lastViewConfigUs >= 1000000) {
@@ -1025,9 +1316,45 @@ void renderFrame(AppState& S) {
 
     XrCompositionLayerQuad leftQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad rightQuad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    const XrCompositionLayerBaseHeader* layers[2] = {nullptr, nullptr};
+    XrCompositionLayerCylinderKHR cylinder{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+    XrCompositionLayerPassthroughFB passthrough{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+    const XrCompositionLayerBaseHeader* layers[4] = {nullptr, nullptr, nullptr, nullptr};
     uint32_t layerCount = 0;
-    if (fs.shouldRender &&
+    bool theaterBackground = false;
+    const bool settingsMode = S.hubEnabled && std::strcmp(S.hubModes.mode(), "settings") == 0;
+    if (fs.shouldRender && S.wantsPassthrough) {
+        if (S.passthroughLayer == XR_NULL_HANDLE && !startPassthrough(S)) {
+            S.wantsPassthrough = false;
+            callHubAction(S.app, "showPassthroughUnavailableAndQuit");
+        } else {
+            passthrough.layerHandle = S.passthroughLayer;
+            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&passthrough);
+        }
+    } else if (fs.shouldRender && S.hubEnabled &&
+        (std::strcmp(S.hubModes.mode(), "hub") == 0 || settingsMode)) {
+        float day = 1.0f;
+        if (S.hubDayCycle) {
+            const time_t now = time(nullptr);
+            if (now != static_cast<time_t>(-1) && now / 60 != S.hubClockMinute) {
+                struct tm local{};
+                if (localtime_r(&now, &local)) {
+                    S.hubDaylight = kitvr::hub::daylight(local.tm_hour, local.tm_min);
+                    S.hubClockMinute = now / 60;
+                }
+            }
+            day = S.hubDaylight;
+        }
+        const auto* hub = S.hubScene.render(S.session, settingsMode ? S.viewSpace : S.localSpace,
+                                           fs.predictedDisplayTime, S.hubModes, day,
+                                           S.hubRayValid ? &S.hubRay : nullptr, false, false,
+                                           settingsMode ? &S.hubSettings : nullptr,
+                                           settingsMode ? kitvr::hub::Vec3{} : S.hubOffset);
+        if (hub) layers[layerCount++] = hub;
+        else if (S.hubScene.failed()) {
+            S.hubEnabled = false;
+            callHubAction(S.app, "showHubUnavailable");
+        }
+    } else if (fs.shouldRender &&
         (!S.net.controlReady() || S.videoEpoch != S.net.controlEpoch() ||
          !S.net.mediaRunning() || !S.net.videoHasRenderedFrame())) {
         const auto phase = S.net.controlReady()
@@ -1038,62 +1365,113 @@ void renderFrame(AppState& S) {
         if (waiting) layers[layerCount++] = waiting;
     } else if (fs.shouldRender && S.videoSwapchain != XR_NULL_HANDLE && S.cfg.height > 0) {
         const bool stereoSbs = S.cfg.stereoSbs && S.cfg.width >= 2 && S.cfg.width % 2 == 0;
-        const uint32_t eyeWidth = stereoSbs ? S.cfg.width / 2 : S.cfg.width;
-        // Size the stereo quads from the eye frusta. This is head-locked presentation, not
-        // pose-matched reprojection of the captured SteamVR frame.
-        XrViewLocateInfo quadViewInfo{XR_TYPE_VIEW_LOCATE_INFO};
-        quadViewInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-        quadViewInfo.displayTime = fs.predictedDisplayTime;
-        quadViewInfo.space = S.viewSpace;
-        XrViewState quadViewState{XR_TYPE_VIEW_STATE};
-        XrView eyeViews[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
-        uint32_t eyeCount = 0;
-        const auto quadViewFlags =
-            XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
-        const bool haveEyes =
-            XR_SUCCEEDED(xrLocateViews(S.session, &quadViewInfo, &quadViewState, 2, &eyeCount,
-                                       eyeViews)) && eyeCount == 2 &&
-            (quadViewState.viewStateFlags & quadViewFlags) == quadViewFlags;
-        if (!haveEyes) {
-            for (auto& view : eyeViews) {
-                view.fov = {-0.85f, 0.85f, 0.85f, -0.85f};
-                view.pose.orientation.w = 1.0f;
+        if (S.hubEnabled && S.theaterMode && !stereoSbs) {
+            const auto* room = S.hubScene.render(S.session, S.localSpace, fs.predictedDisplayTime,
+                                                 S.hubModes, 1.0f, nullptr, false, true);
+            if (room) {
+                layers[layerCount++] = room;
+                theaterBackground = true;
+            } else if (S.hubScene.failed()) {
+                S.hubEnabled = false;
+                callHubAction(S.app, "showHubUnavailable");
             }
         }
-        auto configureQuad = [&](XrCompositionLayerQuad& quad, XrEyeVisibility eye,
-                                 uint32_t imageX, const XrView& view) {
-            const float tanLeft = std::tan(view.fov.angleLeft);
-            const float tanRight = std::tan(view.fov.angleRight);
-            const float tanUp = std::tan(view.fov.angleUp);
-            const float tanDown = std::tan(view.fov.angleDown);
-            const XrQuaternionf orientation = view.pose.orientation;
-            const XrVector3f offset = rotateVector(
-                orientation,
-                {kQuadDistanceM * 0.5f * (tanRight + tanLeft),
-                 kQuadDistanceM * 0.5f * (tanUp + tanDown), -kQuadDistanceM});
-            quad.layerFlags = 0;
-            quad.space = stereoSbs ? S.viewSpace : S.localSpace;
-            quad.eyeVisibility = eye;
-            quad.subImage.swapchain = S.videoSwapchain;
-            quad.subImage.imageRect.offset = {static_cast<int32_t>(imageX), 0};
-            quad.subImage.imageRect.extent = {static_cast<int32_t>(eyeWidth),
-                                               static_cast<int32_t>(S.cfg.height)};
-            quad.subImage.imageArrayIndex = 0;
-            quad.pose.orientation = orientation;
-            quad.pose.position = {view.pose.position.x + offset.x,
-                                  view.pose.position.y + offset.y,
-                                  view.pose.position.z + offset.z};
-            quad.size = {kQuadDistanceM * (tanRight - tanLeft),
-                         kQuadDistanceM * (tanUp - tanDown)};
-        };
-        if (stereoSbs) {
-            configureQuad(leftQuad, XR_EYE_VISIBILITY_LEFT, 0, eyeViews[0]);
-            configureQuad(rightQuad, XR_EYE_VISIBILITY_RIGHT, eyeWidth, eyeViews[1]);
-            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&leftQuad);
-            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&rightQuad);
+        kitvr::DesktopSurface surface{};
+        const bool curved = S.theaterMode
+            ? kitvr::theaterSurface(S.hasCylinderLayer, stereoSbs, S.cfg.width, S.cfg.height, surface)
+            : kitvr::curvedDesktopSurface(S.curvedDesktopRequested, S.hasCylinderLayer,
+                                          stereoSbs, S.cfg.width, S.cfg.height, surface);
+        if (curved) {
+            cylinder.space = S.localSpace;
+            cylinder.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            cylinder.subImage.swapchain = S.videoSwapchain;
+            cylinder.subImage.imageRect.extent = {static_cast<int32_t>(S.cfg.width),
+                                                   static_cast<int32_t>(S.cfg.height)};
+            cylinder.pose.orientation.w = 1.0f;
+            cylinder.radius = surface.radius;
+            cylinder.centralAngle = surface.centralAngle;
+            cylinder.aspectRatio = surface.aspectRatio;
+            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cylinder);
         } else {
-            configureQuad(leftQuad, XR_EYE_VISIBILITY_BOTH, 0, eyeViews[0]);
-            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&leftQuad);
+            const uint32_t eyeWidth = stereoSbs ? S.cfg.width / 2 : S.cfg.width;
+            // Size the stereo quads from the eye frusta. This is head-locked presentation, not
+            // pose-matched reprojection of the captured SteamVR frame.
+            XrViewLocateInfo quadViewInfo{XR_TYPE_VIEW_LOCATE_INFO};
+            quadViewInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            quadViewInfo.displayTime = fs.predictedDisplayTime;
+            quadViewInfo.space = S.viewSpace;
+            XrViewState quadViewState{XR_TYPE_VIEW_STATE};
+            XrView eyeViews[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+            uint32_t eyeCount = 0;
+            const auto quadViewFlags =
+                XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+            const bool haveEyes =
+                XR_SUCCEEDED(xrLocateViews(S.session, &quadViewInfo, &quadViewState, 2, &eyeCount,
+                                           eyeViews)) && eyeCount == 2 &&
+                (quadViewState.viewStateFlags & quadViewFlags) == quadViewFlags;
+            if (!haveEyes) {
+                for (auto& view : eyeViews) {
+                    view.fov = {-0.85f, 0.85f, 0.85f, -0.85f};
+                    view.pose.orientation.w = 1.0f;
+                }
+            }
+            auto configureQuad = [&](XrCompositionLayerQuad& quad, XrEyeVisibility eye,
+                                     uint32_t imageX, const XrView& view) {
+                const float tanLeft = std::tan(view.fov.angleLeft);
+                const float tanRight = std::tan(view.fov.angleRight);
+                const float tanUp = std::tan(view.fov.angleUp);
+                const float tanDown = std::tan(view.fov.angleDown);
+                const XrQuaternionf orientation = view.pose.orientation;
+                const XrVector3f offset = rotateVector(
+                    orientation,
+                    {kQuadDistanceM * 0.5f * (tanRight + tanLeft),
+                     kQuadDistanceM * 0.5f * (tanUp + tanDown), -kQuadDistanceM});
+                quad.layerFlags = 0;
+                quad.space = stereoSbs ? S.viewSpace : S.localSpace;
+                quad.eyeVisibility = eye;
+                quad.subImage.swapchain = S.videoSwapchain;
+                quad.subImage.imageRect.offset = {static_cast<int32_t>(imageX), 0};
+                quad.subImage.imageRect.extent = {static_cast<int32_t>(eyeWidth),
+                                                   static_cast<int32_t>(S.cfg.height)};
+                quad.subImage.imageArrayIndex = 0;
+                quad.pose.orientation = orientation;
+                quad.pose.position = {view.pose.position.x + offset.x,
+                                      view.pose.position.y + offset.y,
+                                      view.pose.position.z + offset.z};
+                quad.size = {kQuadDistanceM * (tanRight - tanLeft),
+                             kQuadDistanceM * (tanUp - tanDown)};
+            };
+            if (stereoSbs) {
+                configureQuad(leftQuad, XR_EYE_VISIBILITY_LEFT, 0, eyeViews[0]);
+                configureQuad(rightQuad, XR_EYE_VISIBILITY_RIGHT, eyeWidth, eyeViews[1]);
+                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&leftQuad);
+                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&rightQuad);
+            } else {
+                if (S.theaterMode) {
+                    leftQuad.space = S.localSpace;
+                    leftQuad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                    leftQuad.subImage.swapchain = S.videoSwapchain;
+                    leftQuad.subImage.imageRect.extent = {static_cast<int32_t>(S.cfg.width),
+                                                           static_cast<int32_t>(S.cfg.height)};
+                    leftQuad.pose.orientation.w = 1.0f;
+                    leftQuad.pose.position = {0, 0, -2.8f};
+                    leftQuad.size = {3.36f, 3.36f * S.cfg.height / S.cfg.width};
+                } else {
+                    configureQuad(leftQuad, XR_EYE_VISIBILITY_BOTH, 0, eyeViews[0]);
+                }
+                layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&leftQuad);
+            }
+        }
+    }
+
+    if (fs.shouldRender && S.hubEnabled && !settingsMode && !theaterBackground && S.hubModes.fade() > 0.0f &&
+        std::strcmp(S.hubModes.mode(), "hub") != 0) {
+        const auto* fade = S.hubScene.render(S.session, S.localSpace, fs.predictedDisplayTime,
+                                             S.hubModes, 1.0f, nullptr, true);
+        if (fade) layers[layerCount++] = fade;
+        else if (S.hubScene.failed()) {
+            S.hubEnabled = false;
+            callHubAction(S.app, "showHubUnavailable");
         }
     }
 
@@ -1102,12 +1480,29 @@ void renderFrame(AppState& S) {
     ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     ei.layerCount = layerCount;
     ei.layers = layers;
-    xrEndFrame(S.session, &ei);
+    const XrResult endResult = xrEndFrame(S.session, &ei);
+    if (XR_FAILED(endResult)) {
+        LOGE("xrEndFrame failed: %d", static_cast<int>(endResult));
+        for (uint32_t i = 0; i < layerCount; ++i) {
+            if (layers[i] == reinterpret_cast<const XrCompositionLayerBaseHeader*>(&passthrough)) {
+                S.wantsPassthrough = false;
+                destroyPassthrough(S);
+                callHubAction(S.app, "showPassthroughUnavailableAndQuit");
+            }
+            if (layers[i] == reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cylinder)) {
+                S.hasCylinderLayer = false;
+                showCurvedDesktopUnavailable(S.app);
+                break;
+            }
+        }
+    }
 }
 
 void cleanup(AppState& S) {
     S.net.shutdown();
     teardownVideo(S);
+    destroyPassthrough(S);
+    S.hubScene.destroy();
     S.waitScene.destroy();
     if (S.bodyTracker != XR_NULL_HANDLE && S.destroyBodyTracker) {
         S.destroyBodyTracker(S.bodyTracker);
@@ -1148,6 +1543,23 @@ void android_main(android_app* app) {
 
     AppState S;
     S.app = app;
+    S.curvedDesktopRequested = stringExtraFromIntent(app, "curved_desktop") == "1";
+    const bool bootDesktop = stringExtraFromIntent(app, "boot_desktop") == "1";
+    S.hubEnabled = true;
+    S.hubStreamActive = bootDesktop;
+    if (bootDesktop && S.hubModes.request("desktop")) S.hubModes.update(0.5f);
+    S.hubDayCycle = stringExtraFromIntent(app, "hub_day_cycle") != "0";
+    S.hubSettings.dayCycle = S.hubDayCycle;
+    S.hubSettings.bootDesktop = bootDesktop;
+    S.hubSettings.muted = stringExtraFromIntent(app, "hub_ambient_mute_native") == "1";
+    const std::string volume = stringExtraFromIntent(app, "hub_ambient_volume_native");
+    if (!volume.empty()) {
+        char* end = nullptr;
+        const long parsed = std::strtol(volume.c_str(), &end, 10);
+        if (end != volume.c_str() && *end == '\0')
+            S.hubSettings.volume = static_cast<int>(std::clamp(parsed, 0L, 100L));
+        else LOGW("Invalid Hub ambience volume; using default");
+    }
     const std::string host = resolveHost(app);
     LOGI("KitVR starting, server host %s", host.c_str());
 
@@ -1156,6 +1568,16 @@ void android_main(android_app* app) {
         cleanup(S);
         ANativeActivity_finish(app->activity);
         return;
+    }
+    if (S.curvedDesktopRequested && !S.hasCylinderLayer) {
+        LOGW("Curved desktop is unavailable; using the flat screen");
+        showCurvedDesktopUnavailable(app);
+    }
+    if (S.hubEnabled && !S.hubScene.initialize(S.instance, S.systemId, S.session,
+                                               S.app->activity->externalDataPath)) {
+        LOGE("Hub initialization failed; continuing with desktop mode");
+        S.hubEnabled = false;
+        callHubAction(app, "showHubUnavailable");
     }
     if (!S.waitScene.initialize(S.instance, S.systemId, S.session)) {
         LOGW("waiting scene unavailable; continuing without it");

@@ -9,6 +9,7 @@ The reference implementation is `crates/proto`.
 | Channel | Transport | Port | Direction | Purpose |
 |---|---|---|---|---|
 | Discovery | mDNS | 5353 | server announces | Find the PC |
+| Pairing | TCP | 9947 | both | Temporary opt-in password-authenticated key exchange |
 | Control | TCP | 9943 | both | Handshake, config, loss recovery, keepalive |
 | Media | UDP | 9944 | video: server to client, tracking/body/views: client to server | Low-latency data |
 
@@ -18,11 +19,41 @@ The server advertises `_kitvr._tcp.local.` on the control port with TXT records
 `ver=2` and `name=<host name>`. The client may also accept a manually typed IP address.
 Discovery metadata is not authenticated.
 
+## Temporary pairing
+
+The PC starts a separate pairing listener only when requested. It generates an unbiased random
+six-digit code, permits at most five connections, and closes after success or 120 seconds.
+The Quest and PC use SRP-6a with the RFC 5054 2048-bit group, SHA-256, identity `KitVR`,
+a random 16-byte salt, and fresh ephemeral values. The code is never sent over the network.
+
+The server sends `KVP1`, the salt, and the 256-byte big-endian padded server public value `B`.
+The client replies with the 256-byte padded public value `A`, then HMAC-SHA-256 of
+`"KitVR pairing client v1" || salt || A || B`, keyed by SHA-256 of the minimally encoded SRP
+premaster secret. After verifying it and checking the deadline, the server generates and persists a
+fresh 32-byte per-pairing key, then sends it as AES-256-GCM ciphertext with its 16-byte tag. The AES key is
+HMAC-SHA-256 of `"KitVR pairing key v1"` under the same SRP-derived key; the nonce is twelve
+zero bytes and the associated data is the client-proof transcript. Fresh SRP ephemerals provide
+a fresh encryption key on each attempt. The client stores the long-term key only after GCM
+authentication succeeds. This pairing exchange is separate from the existing v2 session handshake.
+
+For device listing, newer servers append `KVD1` after the ciphertext. A newer client replies
+with a big-endian `u16` length followed by AES-256-GCM ciphertext containing a 36-byte lowercase
+UUID and a 1–128 byte UTF-8 device name. The key is HMAC-SHA-256 of
+`"KitVR pairing device v1"` under the SRP-derived key, with zero nonce and the pairing transcript
+as associated data. The server persists the identity and replies with HMAC-SHA-256 of
+`"KitVR pairing device ack v1" || ciphertext` under the SRP-derived key. Older clients may close
+after receiving the pairing key; newer clients accept an older server closing before `KVD1`.
+Older clients without metadata are recorded as unnamed headsets. Previously registered records
+without individual credentials refer to the legacy shared key. Device revocation removes the
+individual credential and rotates the legacy shared key, invalidating every old shared-key client;
+they must pair again. Other individual credentials remain valid. Revocation is checked during active
+sessions as well as future handshakes. The desktop can also rotate legacy access separately.
+
 ## Session flow
 
 1. Client opens a TCP connection to the control port and sends a 68-byte pairing request:
    `KVH2`, a 32-byte random client nonce, and a 32-byte HMAC-SHA-256 proof. The server
-   verifies the proof using the pairing key, then replies with `KVS2`, a random 32-byte
+   verifies the proof against the legacy key and current individual keys, then replies with `KVS2`, a random 32-byte
    server nonce, and its 32-byte HMAC-SHA-256 proof. Invalid or unsupported handshakes
    are closed; there is no unencrypted fallback.
 2. Both sides derive four separate AES-256 keys with HKDF-SHA-256 using the pairing key,
@@ -112,8 +143,9 @@ Design notes:
   zero. A recently received tracking pose is not necessarily the pose used to render a frame.
   The current client does not yet reproject video frames.
 - **Payload size.** Default 1200 bytes per packet to stay under a 1500 byte MTU with IP/UDP headers.
-- **Loss handling (v1).** If any packet of a slice is missing when the next frame's packets
-  begin to arrive, the client drops that frame and sends `KeyframeRequest`. The client also drops
+- **Loss handling.** The client buffers one newer frame for up to 10 ms while completing the
+  preceding frame. If packets are still missing or a third frame arrives, it drops the incomplete
+  frame and sends `KeyframeRequest`. The client also drops
   in-progress frames with inconsistent packet counts, keyframe flags, pose timestamps, or
   conflicting duplicate packet contents. FEC is a later addition.
 

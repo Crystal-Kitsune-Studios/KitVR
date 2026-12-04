@@ -89,4 +89,6 @@ endif()
 
 install(FILES driver/driver.vrdrivermanifest DESTINATION kitvr)
 install(DIRECTORY driver/resources/ DESTINATION kitvr/resources)
+install(FILES steamlink/driver.vrdrivermanifest DESTINATION kitvr_steamlink)
+install(DIRECTORY steamlink/resources/ DESTINATION kitvr_steamlink/resources)
 install(FILES README.md DESTINATION kitvr)

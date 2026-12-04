@@ -20,7 +20,8 @@ SECURITY.md     supported versions and how to report vulnerabilities
 
 You need Rust, ffmpeg on your PATH, and a Quest with developer mode enabled.
 
-1. On the PC (Windows or Linux), allow TCP 9943 and UDP 9944 through the firewall, then:
+1. On the PC (Windows or Linux), allow TCP 9943 and UDP 9944 through the firewall, plus TCP
+   9947 for temporary pairing, then:
 
    ```
    cargo test --workspace
@@ -28,9 +29,16 @@ You need Rust, ffmpeg on your PATH, and a Quest with developer mode enabled.
    ```
 
    This streams ffmpeg's test pattern with software HEVC encoding, so it works on any machine.
-   Set `KITVR_FFMPEG` if ffmpeg is not on PATH. On first run, the server creates a pairing key
-   and prints it; enter that 64-character key in the Quest launcher. Keep it private. To display
-   it again, run `kitvr-server --show-pairing-key`.
+   Set `KITVR_FFMPEG` if ffmpeg is not on PATH. On first run, the server creates a private pairing
+   key. Start a temporary pairing window with `kitvr-server --pair` or **Pair a Quest** in KitVR
+   Desktop, then enter the six-digit code on the Quest. It expires after two minutes or five
+   attempts. The Quest saves the strong key in app-private storage for future connections. The original
+   `kitvr-server --show-pairing-key` workflow remains available for older clients.
+   KitVR Desktop lists headsets paired with the updated app by model and app-generated UUID.
+   New pairings use independent keys and can be revoked in **Paired devices**. Revoking a device
+   also rotates the older shared key, so all shared-key clients must pair again. Other individually
+   paired devices remain authorized. Older clients without device metadata appear as unnamed headsets.
+   Pair older connections again to give them individual credentials.
 
 2. Build and install the Quest app, launch it, and select **Find PCs** to discover the server.
   You can still enter the PC's IP address manually. See [quest/README.md](quest/README.md).
@@ -92,17 +100,26 @@ The option is off at every desktop app launch.
 
 ### Desktop avatar
 
-Choose **Open desktop avatar** in KitVR Desktop and drop in a VRM 0.x or 1.0 file you have
-permission to use. VRChat does not expose an avatar's model through OSC; an avatar available only
-inside VRChat cannot be imported directly. Enable **Send tracking to desktop avatar** before
-starting the server (or pass `--avatar-tracking`). The left stick moves the character along the
+Choose **Choose avatar...** in KitVR Desktop to select a VRM 0.x or 1.0 file you have
+permission to use, or select one from the mascot menu. You can also drop a file on the mascot.
+If the mascot is already open, use its menu or close it before choosing from KitVR Desktop.
+In the Quest launcher, **Immersive curved desktop** wraps the desktop stream onto a
+world-anchored 180-degree screen when supported. The avatar remains part of the captured
+desktop image, rather than a separate 3D object.
+VRChat does not expose an avatar's model through OSC; an avatar available only
+inside VRChat cannot be imported directly. If an avatar faces backward, choose **Reverse avatar
+view** in its menu or launch `kitvr-mascot avatar.vrm --reverse-view`. Enable **Send tracking to
+desktop avatar** before starting the server (or pass `--avatar-tracking`). The left stick moves the character along the
 desktop; head and hand poses drive an approximate animation. On hardware that supplies body
 tracking, valid hips, knees and ankles also drive the legs. Quest 2 has not reported full-body
 tracking support. Tracking stops after packets time out.
 
-The avatar's menu button offers an application list on Linux outside Flatpak; enable
-hand/controller mouse to operate the menu from the headset. The current menu cannot launch host
-applications from Flatpak and is not yet available on Windows. The avatar uses X11/XWayland on
+Press the left controller's menu button to open the avatar's application list; use the left stick
+to choose an application and X to launch it. You can also use the avatar's on-screen menu and,
+with hand/controller mouse enabled, select applications with the pointer. Windows lists shortcuts
+from the user's and shared Start Menu Programs folders; Store apps without shortcuts there are not
+listed. Linux lists desktop entries outside Flatpak; it cannot launch host applications from Flatpak.
+The avatar uses X11/XWayland on
 Linux; desktop policies can prevent overlay positioning or click-through. This is a separate
 desktop VRM character, not a direct rendering of the VRChat avatar. Tracking forwarded over
 loopback can be read by local processes; enable avatar tracking only when those local processes

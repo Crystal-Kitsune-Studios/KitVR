@@ -243,7 +243,7 @@ struct Slot {
 };
 
 // A submitted copy for the worker to publish. `fence` signals when the copy finished; `release`, if
-// set, is cleared after publishing so a virtual swapchain image can be handed out again.
+// set, is cleared then so a virtual swapchain image can be handed out again.
 struct Job {
     size_t slot = 0;
     VkFence fence = VK_NULL_HANDLE;
@@ -394,6 +394,7 @@ void publishWorker(Capture* capture) {
         Slot& slot = capture->slots[job.slot];
         const VkResult waited = data->waitForFences(data->device, 1, &job.fence, VK_TRUE,
                                                     1000000000ull);
+        if (job.release != nullptr && waited == VK_SUCCESS) job.release->store(false);
         if (waited == VK_SUCCESS && open) {
             if (!slot.coherent) {
                 VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
@@ -405,7 +406,6 @@ void publishWorker(Capture* capture) {
         } else if (waited != VK_SUCCESS) {
             logLine("frame readback did not finish (%d)", static_cast<int>(waited));
         }
-        if (job.release != nullptr && waited == VK_SUCCESS) job.release->store(false);
         std::lock_guard<std::mutex> lock(capture->mutex);
         // A timed out slot stays busy so its fence and semaphore are never reused while pending.
         if (waited == VK_SUCCESS) slot.busy = false;
@@ -694,7 +694,10 @@ uint64_t vblankEpochNs() {
     return epoch;
 }
 
-uint64_t vblankCount(uint64_t nowNs) { return (nowNs - vblankEpochNs()) / refreshPeriodNs(); }
+uint64_t vblankCount(uint64_t nowNs) {
+    const uint64_t epoch = vblankEpochNs();
+    return nowNs <= epoch ? 0 : (nowNs - epoch) / refreshPeriodNs();
+}
 
 uint64_t nextVblankNs(uint64_t nowNs) {
     return vblankEpochNs() + (vblankCount(nowNs) + 1) * refreshPeriodNs();
@@ -715,7 +718,7 @@ struct VirtualImage {
     bool submitted = false;              // `released` has a pending or finished submission
     bool acquired = false;
     uint64_t availableNs = 0;            // when the next frame replaces it on the simulated screen
-    std::atomic<bool> copying{false};    // the frame ring worker still reads its copy
+    std::atomic<bool> copying{false};    // worker has not yet observed completion of the GPU copy
 };
 
 struct VirtualSwapchain {

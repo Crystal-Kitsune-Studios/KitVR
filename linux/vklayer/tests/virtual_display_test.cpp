@@ -52,8 +52,10 @@ bool require(VkResult result, const char* what) {
 }  // namespace
 
 int main() {
-    const uint32_t width = 640;
-    const uint32_t height = 360;
+    const char* configuredWidth = std::getenv("KITVR_DISPLAY_WIDTH");
+    const char* configuredHeight = std::getenv("KITVR_DISPLAY_HEIGHT");
+    const uint32_t width = configuredWidth ? std::strtoul(configuredWidth, nullptr, 10) : 640;
+    const uint32_t height = configuredHeight ? std::strtoul(configuredHeight, nullptr, 10) : 360;
     void* loader = dlopen("libvulkan.so.1", RTLD_NOW);
     if (loader == nullptr) {
         std::printf("FAIL no Vulkan loader\n");
@@ -213,6 +215,11 @@ int main() {
     if (!require(vkCreateSwapchainKHR(device, &swapchainInfo, nullptr, &swapchain), "create swapchain")) {
         return 1;
     }
+    uint64_t initialCounter = UINT64_MAX;
+    check(vkGetSwapchainCounterEXT(device, swapchain, VK_SURFACE_COUNTER_VBLANK_BIT_EXT,
+                                  &initialCounter) == VK_SUCCESS &&
+              initialCounter == 0,
+          "first vblank counter starts at zero");
     uint32_t imageCount = 0;
     vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr);
     std::vector<VkImage> images(imageCount);
@@ -360,7 +367,7 @@ int main() {
         std::memcpy(header, ring, sizeof(header));
         std::memcpy(&frameId, ring + 32, sizeof(frameId));
         check(header[1] == 2 && header[2] == width && header[3] == height && header[4] == 0,
-              "ring holds version 2 640x360 BGRA8");
+              "ring holds version 2 BGRA8 at the configured resolution");
         std::printf("     %llu frames published\n", static_cast<unsigned long long>(frameId));
         check(frameId >= kFrames - 16, "unlocked frames reached the ring");
         // Centre pixel of the last frame, BGRA.

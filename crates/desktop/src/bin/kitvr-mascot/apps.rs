@@ -107,9 +107,70 @@ pub fn list() -> io::Result<Vec<Application>> {
     Ok(result)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn scan_start_menu(dir: &std::path::Path, base: &std::path::Path, entries: &mut Vec<(String, Application)>) -> io::Result<()> {
+    let children = match std::fs::read_dir(dir) {
+        Ok(children) => children,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for child in children {
+        let child = child?;
+        let kind = child.file_type()?;
+        let path = child.path();
+        if kind.is_dir() {
+            scan_start_menu(&path, base, entries)?;
+        } else if kind.is_file() && path.extension().and_then(|v| v.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url")) {
+            if let Some(name) = path.file_stem().and_then(|v| v.to_str()) {
+                let id = path.strip_prefix(base).map_err(io::Error::other)?.to_string_lossy().to_lowercase();
+                entries.push((id, Application { name: name.to_string(), path: path.clone() }));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut path = std::ptr::null_mut();
+    let result = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path) };
+    if result < 0 {
+        return Err(io::Error::other(format!("Could not find Windows Start menu (HRESULT {result:#x})")));
+    }
+    let length = unsafe { (0..).find(|&i| *path.add(i) == 0).unwrap() };
+    let value = std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(path, length) });
+    unsafe { CoTaskMemFree(path.cast()) };
+    Ok(PathBuf::from(value))
+}
+
+#[cfg(windows)]
 pub fn list() -> io::Result<Vec<Application>> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "Application menu is currently available on Linux only"))
+    use std::collections::HashSet;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_CommonPrograms, FOLDERID_Programs};
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for id in [&FOLDERID_Programs, &FOLDERID_CommonPrograms] {
+        let dir = known_folder(id)?;
+        let mut entries = Vec::new();
+        scan_start_menu(&dir, &dir, &mut entries)?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, app) in entries {
+            if seen.insert(id) {
+                result.push(app);
+            }
+        }
+    }
+    result.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(result)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn list() -> io::Result<Vec<Application>> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Application menu is unavailable on this platform"))
 }
 
 #[cfg(target_os = "linux")]
@@ -123,9 +184,52 @@ pub fn launch(app: &Application) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn launch(app: &Application) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let path: Vec<u16> = app.path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let initialized = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    if initialized < 0 {
+        return Err(io::Error::other(format!("Could not initialize Windows shell (HRESULT {initialized:#x})")));
+    }
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), path.as_ptr(),
+            std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL)
+    } as isize;
+    unsafe { CoUninitialize() };
+    if result <= 32 {
+        return Err(io::Error::other(format!("Could not launch {} (Windows shell error {result})", app.name)));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn launch(_app: &Application) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "Application launch is currently available on Linux only"))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Application launch is unavailable on this platform"))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn discovers_nested_start_menu_shortcuts() {
+        let root = std::env::temp_dir().join(format!("kitvr-start-menu-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Games")).unwrap();
+        std::fs::write(root.join("Games").join("Example.LNK"), "").unwrap();
+        std::fs::write(root.join("Games").join("ignore.txt"), "").unwrap();
+        let mut apps = Vec::new();
+        scan_start_menu(&root, &root, &mut apps).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].1.name, "Example");
+        std::fs::remove_file(root.join("Games").join("Example.LNK")).unwrap();
+        std::fs::remove_file(root.join("Games").join("ignore.txt")).unwrap();
+        std::fs::remove_dir(root.join("Games")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

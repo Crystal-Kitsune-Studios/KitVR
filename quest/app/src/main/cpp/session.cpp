@@ -18,7 +18,7 @@
 
 #include "control_send.h"
 #include "log.h"
-#include "video_frame.h"
+#include "video_reorder.h"
 
 namespace kitvr {
 
@@ -579,7 +579,7 @@ void Session::sendViewConfig(const EyeViewConfig eyes[2]) {
 
 void Session::mediaLoop() {
     std::vector<uint8_t> buf(2048);
-    std::optional<VideoFrame> cur;
+    VideoReorder frames;
     bool waitingForKey = true;  // join the stream at a keyframe
     uint32_t lastGood = 0;
     uint32_t seenEpoch = epoch_;
@@ -594,21 +594,46 @@ void Session::mediaLoop() {
         lastKeyReq = t;
         sendControl(encodeKeyframeRequest(lastGood));
     };
+    auto lostFrame = [&](bool invalid) {
+        if (!waitingForKey) {
+            LOGW("%s; waiting for a keyframe", invalid ? "inconsistent video frame packets" : "video frame lost");
+        }
+        waitingForKey = true;
+        requestKey();
+    };
+    auto completeFrame = [&](VideoFrame& frame) {
+        if (waitingForKey && !frame.key) {
+            requestKey();
+        } else {
+            waitingForKey = false;
+            const auto pts = frame.poseTs ? frame.poseTs : nowUs();
+            if (!decoder_.submit(frame.assemble(), frame.key, static_cast<int64_t>(pts))) {
+                waitingForKey = true;
+                requestKey();
+            } else {
+                lastGood = frame.id;
+            }
+        }
+    };
 
     while (!mediaStop_) {
         pollfd pfd{udpFd_, POLLIN, 0};
-        if (poll(&pfd, 1, 100) <= 0) continue;
+        if (poll(&pfd, 1, frames.pollTimeoutMs()) <= 0) {
+            if (epoch_ == seenEpoch) frames.expire(nowUs(), completeFrame, lostFrame);
+            continue;
+        }
         ssize_t n = recv(udpFd_, buf.data(), buf.size(), 0);
         if (n <= 0) continue;
 
         if (epoch_ != seenEpoch) {  // new control session means the server restarted its stream
             seenEpoch = epoch_;
-            cur.reset();
+            frames.reset();
             waitingForKey = true;
             newestMediaSequence = 0;
             mediaReplayBits = 0;
             haveMediaSequence = false;
         }
+        frames.expire(nowUs(), completeFrame, lostFrame);
 
         const uint8_t* packetData = buf.data();
         size_t packetSize = static_cast<size_t>(n);
@@ -655,42 +680,7 @@ void Session::mediaLoop() {
         // Version 1 of the client handles one slice per frame.
         if (h.sliceCount != 1 || h.sliceIdx != 0 || h.packetCount == 0 || h.packetIdx >= h.packetCount) continue;
 
-        bool newer = !cur || static_cast<int32_t>(h.frameId - cur->id) > 0;
-        if (newer) {
-            if (cur && (!cur->delivered || h.frameId != cur->id + 1u)) {
-                if (!waitingForKey) LOGW("video frame lost; waiting for a keyframe");
-                waitingForKey = true;
-                requestKey();
-            }
-            cur.emplace(h);
-        } else if (h.frameId != cur->id) {
-            continue;  // late packet from an older frame
-        }
-
-        if (cur->delivered) continue;
-        const bool alreadyRejected = cur->isRejected();
-        auto result = cur->add(h, payload);
-        if (result == VideoFrame::Result::Invalid) {
-            if (!alreadyRejected) LOGW("inconsistent video frame packets; waiting for a keyframe");
-            waitingForKey = true;
-            requestKey();
-            continue;
-        }
-        if (result == VideoFrame::Result::Complete) {
-            cur->delivered = true;
-            if (waitingForKey && !cur->key) {
-                requestKey();  // references are broken, skip until the next keyframe
-            } else {
-                waitingForKey = false;
-                const auto pts = cur->poseTs ? cur->poseTs : nowUs();
-                if (!decoder_.submit(cur->assemble(), cur->key, static_cast<int64_t>(pts))) {
-                    waitingForKey = true;
-                    requestKey();
-                } else {
-                    lastGood = cur->id;
-                }
-            }
-        }
+        frames.push(h, payload, nowUs(), completeFrame, lostFrame);
     }
 }
 

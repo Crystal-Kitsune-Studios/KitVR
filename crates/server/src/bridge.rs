@@ -283,6 +283,17 @@ fn run_with_ffmpeg(
     stop: &AtomicBool,
     ffmpeg: &str,
 ) -> io::Result<()> {
+    // A reconnect must refresh the mapping: SteamVR can restart or change its capture geometry.
+    #[cfg(any(target_os = "linux", windows))]
+    let updated_settings = if let Source::SteamVr(ring) = &settings.source {
+        let mut updated = settings.clone();
+        updated.source = Source::SteamVr(ring.reopen()?);
+        Some(updated)
+    } else {
+        None
+    };
+    #[cfg(any(target_os = "linux", windows))]
+    let settings = updated_settings.as_ref().unwrap_or(settings);
     let args = ffmpeg_args(settings);
     println!("{} {}", ffmpeg, args.join(" "));
     let mut capture: Option<std::process::Child> = None;
@@ -482,7 +493,13 @@ impl FramePacer {
     }
 
     fn sent(&mut self, now: std::time::Instant) {
-        self.next = now + self.interval;
+        // Keep small scheduler and copy delays from accumulating into a lower frame rate.
+        // After a substantial stall, restart the cadence instead of sending a catch-up burst.
+        if now.saturating_duration_since(self.next) >= self.interval / 2 {
+            self.next = now + self.interval;
+        } else {
+            self.next += self.interval;
+        }
     }
 }
 
@@ -508,7 +525,7 @@ fn spawn_ring_feeder(
             match ring.read_frame(&mut frame) {
                 Ok(true) => {}
                 Ok(false) => {
-                    std::thread::sleep(pacer.interval);
+                    std::thread::sleep(pacer.interval.min(std::time::Duration::from_millis(1)));
                     continue;
                 }
                 Err(error) => {
@@ -729,6 +746,34 @@ mod tests {
         assert!(pacer.remaining(delayed + Duration::from_millis(1)) > Duration::ZERO);
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn steamvr_feeder_does_not_accumulate_small_scheduling_delays() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pacer = FramePacer::new(60, start);
+        pacer.sent(start);
+        for frame in 1..=60 {
+            let scheduled = start + pacer.interval * frame;
+            let actual = scheduled + Duration::from_millis(1);
+            assert_eq!(pacer.remaining(actual), Duration::ZERO);
+            pacer.sent(actual);
+        }
+        assert_eq!(pacer.next, start + pacer.interval * 61);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn steamvr_feeder_resets_after_a_half_interval_delay() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pacer = FramePacer::new(60, start);
+        pacer.sent(start);
+        let late = start + pacer.interval + Duration::from_millis(10);
+        pacer.sent(late);
+        assert_eq!(pacer.remaining(late), pacer.interval);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn steamvr_feeder_does_not_exceed_stream_fps() {
@@ -775,6 +820,119 @@ mod tests {
         assert!(frames >= 3, "only {frames} frames were fed");
         assert!(frames as f64 <= 1.0 + elapsed.as_secs_f64() * 30.0,
                 "{frames} frames in {elapsed:?} exceeds 30 fps");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steamvr_feeder_retries_promptly_when_a_frame_arrives_after_its_deadline() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let name = format!("kitvr-feeder-late-frame-test-{}", std::process::id());
+        let path = std::path::Path::new("/dev/shm").join(&name);
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        file.set_len(64).unwrap();
+        let mapped = unsafe {
+            libc::mmap(std::ptr::null_mut(), 64, libc::PROT_READ | libc::PROT_WRITE,
+                       libc::MAP_SHARED, file.as_raw_fd(), 0)
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        let base = mapped as *mut u8;
+        for (i, value) in [0x4B56_5246u32, 1, 2, 2, 0, 8, 16, 0].iter().enumerate() {
+            unsafe { std::ptr::write_unaligned(base.add(i * 4) as *mut u32, *value) };
+        }
+        let id = unsafe { &*(base.add(32) as *const AtomicU64) };
+        id.store(1, Ordering::Release);
+        let ring = crate::steamvr::SteamVrRing::open(&name).unwrap();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stop = AtomicBool::new(false);
+        let feeder = spawn_ring_feeder(ring, child.stdin.take().unwrap(), 2, StopFlag(&stop));
+        let (tx, rx) = mpsc::channel();
+        let mut stdout = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut frame = [0; 16];
+            while stdout.read_exact(&mut frame).is_ok() {
+                if tx.send(()).is_err() { break; }
+            }
+        });
+        let first = rx.recv_timeout(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(600));
+        id.store(2, Ordering::Release);
+        let second = rx.recv_timeout(Duration::from_millis(250));
+        stop.store(true, Ordering::Relaxed);
+        feeder.join().unwrap();
+        reader.join().unwrap();
+        assert!(child.wait().unwrap().success());
+        unsafe { libc::munmap(mapped, 64) };
+        std::fs::remove_file(path).unwrap();
+        assert!(first.is_ok(), "first frame was not sent");
+        assert!(second.is_ok(), "late frame waited for another full frame interval");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steamvr_resize_stops_feeder_instead_of_sending_partial_frames() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let name = format!("kitvr-feeder-resize-test-{}", std::process::id());
+        let path = std::path::Path::new("/dev/shm").join(&name);
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        file.set_len(80).unwrap();
+        let mapped = unsafe {
+            libc::mmap(std::ptr::null_mut(), 80, libc::PROT_READ | libc::PROT_WRITE,
+                       libc::MAP_SHARED, file.as_raw_fd(), 0)
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        let base = mapped as *mut u8;
+        for (i, value) in [0x4B56_5246u32, 2, 2, 2, 0, 8, 16, 0].iter().enumerate() {
+            unsafe { std::ptr::write_unaligned(base.add(i * 4) as *mut u32, *value) };
+        }
+        let ring = crate::steamvr::SteamVrRing::open(&name).unwrap();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stop = AtomicBool::new(false);
+        let feeder = spawn_ring_feeder(ring, child.stdin.take().unwrap(), 60, StopFlag(&stop));
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        unsafe {
+            std::ptr::write_bytes(base.add(48), 0x11, 16);
+            (*(base.add(32) as *const AtomicU64)).store(1, Ordering::Release);
+        }
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let mut stdout = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut first = [0; 16];
+            stdout.read_exact(&mut first).unwrap();
+            tx.send(first).unwrap();
+            let mut rest = Vec::new();
+            stdout.read_to_end(&mut rest).unwrap();
+            rest
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), [0x11; 16]);
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        unsafe {
+            std::ptr::write_unaligned(base.add(8) as *mut u32, 4);
+            std::ptr::write_unaligned(base.add(20) as *mut u32, 16);
+            std::ptr::write_unaligned(base.add(24) as *mut u32, 32);
+            (*(base.add(32) as *const AtomicU64)).store(2, Ordering::Release);
+        }
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) }, 0);
+        let start = std::time::Instant::now();
+        while !feeder.is_finished() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = feeder.is_finished();
+        stop.store(true, Ordering::Relaxed);
+        feeder.join().unwrap();
+        assert!(reader.join().unwrap().is_empty());
+        assert!(child.wait().unwrap().success());
+        unsafe { libc::munmap(mapped, 80) };
+        std::fs::remove_file(path).unwrap();
+        assert!(finished, "feeder did not stop after the capture resized");
     }
 
     #[cfg(target_os = "linux")]

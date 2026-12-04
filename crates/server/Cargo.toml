@@ -5,7 +5,11 @@ edition.workspace = true
 
 [dependencies]
 kitvr-core = { path = "../core" }
+if-addrs = "0.15"
 mdns-sd = "0.21"
+ring = "0.17"
+sha2 = "0.11"
+srp = "=0.7.0-rc.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", features = ["screencast", "remote_desktop"] }
@@ -16,4 +20,4 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # Linux uses parec and pacat from pulseaudio-utils instead, so it needs no crate.
 [target.'cfg(windows)'.dependencies]
 cpal = "0.15"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }

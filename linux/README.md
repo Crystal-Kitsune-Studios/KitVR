@@ -50,13 +50,17 @@ when the layer and the server are in different sandboxes, such as when the serve
 The ring is a single frame slot. On Linux, version 2 uses an advisory `flock`: the reader holds a
 shared lock while copying, and the producer takes an exclusive lock when publishing. If a reader
 is copying, the producer drops that frame rather than blocking the compositor. Update the server
-and layer together; older servers reject version 2. The server still accepts legacy version 1 but
-warns that its frames may tear because that producer does not participate in locking.
+and layer together; older servers reject version 2. On Windows, version 2 uses a named mutex
+(`Local\\kitvr-steamvr.mutex` by default) for the same purpose. Update the Windows driver and
+server together. The server still accepts legacy version 1 on either platform but warns that its
+frames may tear because that producer does not participate in locking.
+If the capture geometry changes during a stream, the server ends that session; the Quest reconnects
+and the server reopens the ring with the new geometry instead of feeding mismatched frames to FFmpeg.
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 4 | magic `KVRF` (`0x4B565246`) |
-| 4 | 4 | version, `2` on Linux; `1` for the legacy and Windows layouts |
+| 4 | 4 | version, `2` for synchronized producers; `1` for legacy producers |
 | 8 | 4 | width in pixels |
 | 12 | 4 | height in pixels |
 | 16 | 4 | format, `0` = BGRA8, `1` = RGBA8, `2` = X2RGB10 (A2R10G10B10), `3` = X2BGR10 (A2B10G10R10) |
@@ -64,7 +68,7 @@ warns that its frames may tear because that producer does not participate in loc
 | 24 | 4 | payload bytes, `stride * height` |
 | 28 | 4 | reserved |
 | 32 | 8 | frame id, bumped on every publish |
-| 40 | 8 | `CLOCK_MONOTONIC` timestamp in nanoseconds |
+| 40 | 8 | monotonic timestamp in nanoseconds |
 | 48 | payload | pixels |
 
 `crates/server/src/steamvr.rs` is the reference reader.
@@ -113,6 +117,7 @@ the pacing and the ring contents:
 ```
 cmake -S linux/vklayer -B linux/vklayer/build -DKITVR_LAYER_TESTS=ON
 cmake --build linux/vklayer/build
+linux/vklayer/build/readback_release_test
 KITVR_VIRTUAL_DISPLAY=1 KITVR_DISPLAY_WIDTH=640 KITVR_DISPLAY_HEIGHT=360 \
 KITVR_STEAMVR_SHM=kitvr-display-test VK_LAYER_PATH=linux/vklayer/build \
 VK_INSTANCE_LAYERS=VK_LAYER_CKS_kitvr linux/vklayer/build/virtual_display_test
@@ -132,14 +137,14 @@ Start `kitvr-server` and the Quest client so poses reach the driver.
 
 ## Limitations
 
-- The layer waits for the readback to finish before returning from the present call, which costs a
-  few milliseconds per frame. Doing the readback on the next present instead would trade latency
-  for the same result.
+- GPU copies and CPU publication run asynchronously, but full-resolution readback still consumes
+  GPU and memory bandwidth and can drop frames when the capture pipeline cannot keep up.
 - The captured image is whatever vrcompositor presents, including the mirror layout. Choose the
   eye layout in SteamVR's display mirror settings before streaming.
-- At the default 3664x1920 the server's CPU path (copy, pipe, colour conversion in ffmpeg) does not
-  sustain 90 fps; the layer itself publishes at the display rate. The server samples at no more
-  than the configured stream FPS, dropping intermediate frames when the display runs faster.
+- At the default 3664x1920 the server's CPU path (copy, pipe, colour conversion in ffmpeg) may not
+  sustain 90 fps. The server samples at no more than the configured stream FPS, dropping
+  intermediate frames when capture runs faster. Small scheduling delays do not accumulate into
+  the sampling cadence; larger stalls reset it rather than sending a burst of old frames.
 - SteamVR updates replace `vrcompositor`; run `install.sh` again after an update.
 - The image is not reprojected. SteamVR renders at its own resolution and the headset displays it
   as a flat stereo pair, so head motion is tracked but not compensated.

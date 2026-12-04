@@ -6,12 +6,23 @@ The controller profile supplies default legacy-game and SteamVR dashboard bindin
 
 ## Install
 
-1. Extract the `kitvr` directory from the archive.
+1. Extract both the `kitvr` and `kitvr_steamlink` directories from the archive.
 2. Locate `vrpathreg` in the SteamVR installation (`bin/win64` on Windows or `bin/linux64` on Linux).
 3. Run `vrpathreg adddriver <path-to-kitvr-directory>`.
 4. Start the KitVR server and Quest client, then start or restart SteamVR.
 
-Remove it with `vrpathreg removedriver <path-to-kitvr-directory>`.
+Remove the drivers with `vrpathreg removedriver <path-to-kitvr-directory>` and
+`vrpathreg removedriver <path-to-kitvr_steamlink-directory>`.
+
+## Steam Link on Quest
+
+`kitvr_steamlink` is an experimental resource-only profile, not a Steam Link streaming driver.
+[Valve's integration guide](https://github.com/ValveSoftware/openvr/wiki/Steam-Link-Integration-for-External-Vendors)
+describes these settings for unknown headsets and generic controllers; Quest is already supported
+by Steam Link, so the profile may not be used. It has not been validated with Steam Link.
+The active `kitvr` driver always registers its own HMD and controllers, so coexistence with a
+Steam Link session is not established. Do not register the experimental profile expecting it to
+make Steam Link use the KitVR driver.
 
 ## Frames on Windows
 
