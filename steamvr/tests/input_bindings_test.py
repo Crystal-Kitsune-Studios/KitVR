@@ -4,6 +4,7 @@ import unittest
 
 
 INPUT = pathlib.Path(__file__).resolve().parents[1] / "driver" / "resources" / "input"
+STEAMLINK = pathlib.Path(__file__).resolve().parents[1] / "steamlink"
 
 
 class InputBindingsTest(unittest.TestCase):
@@ -37,6 +38,9 @@ class InputBindingsTest(unittest.TestCase):
 
     def test_dashboard_mouse_has_distinct_pinch_and_grip_actions(self):
         bindings = json.loads((INPUT / "vrcompositor_bindings_kitvr_touch.json").read_text())
+        poses = {pose["path"] for pose in bindings["bindings"]["/actions/lasermouse"]["poses"]}
+        for hand in ("left", "right"):
+            self.assertIn(f"/user/hand/{hand}/pose/aim", poses)
         sources = bindings["bindings"]["/actions/lasermouse"]["sources"]
         clicks = {
             source["path"]: source["inputs"]["click"]["output"]
@@ -47,6 +51,36 @@ class InputBindingsTest(unittest.TestCase):
                              "/actions/lasermouse/in/leftclick")
             self.assertEqual(clicks[f"/user/hand/{hand}/input/grip"],
                              "/actions/lasermouse/in/rightclick")
+
+    def test_steam_link_resource_driver_profiles_supported_quest_products(self):
+        manifest = json.loads((STEAMLINK / "driver.vrdrivermanifest").read_text())
+        settings = json.loads(
+            (STEAMLINK / "resources/settings/default.vrsettings").read_text()
+        )
+        self.assertTrue(manifest["resourceOnly"])
+        self.assertEqual(manifest["name"], "kitvr_steamlink")
+
+        profile_path = "input/kitvr_steamlink_controller_profile.json"
+        profile = json.loads((STEAMLINK / "resources" / profile_path).read_text())
+        self.assertEqual(profile["controller_type"], "kitvr_steamlink_touch")
+        self.assertEqual(profile["resource_root"], manifest["name"])
+        self.assertEqual(profile["driver_name"], manifest["name"])
+
+        for product in ("hollywood", "eureka", "panther", "seacliff"):
+            hmd = settings[f"vrlink_{product}"]
+            self.assertTrue(hmd["enable"])
+            self.assertEqual(hmd["resourceRoot"], manifest["name"])
+            self.assertEqual(hmd["inputProfilePath"], f"{{{manifest['name']}}}/{profile_path}")
+            self.assertEqual(hmd["controllerType"], profile["controller_type"])
+            for hand in ("left", "right"):
+                controller = settings[f"vrlink_{product}_controller_{hand}"]
+                self.assertEqual(controller["controllerType"], profile["controller_type"])
+                self.assertEqual(controller["inputProfilePath"], hmd["inputProfilePath"])
+
+        for binding in profile["default_bindings"]:
+            filename = binding["binding_url"]
+            bindings = json.loads((STEAMLINK / "resources/input" / filename).read_text())
+            self.assertEqual(bindings["controller_type"], profile["controller_type"])
 
 
 if __name__ == "__main__":

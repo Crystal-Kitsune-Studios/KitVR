@@ -1,0 +1,130 @@
+{
+  "vrlink_hollywood": {
+    "enable": true,
+    "modelNumber": "KitVR Quest 2",
+    "trackingSystemName": "KitVR",
+    "manufacturerName": "Crystal Kitsune Studios",
+    "renderModelName": "generic_hmd",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch",
+    "deviceType": "kitvr/quest",
+    "serialNumber": "KITVR-LINK-HMD",
+    "resourceRoot": "kitvr_steamlink",
+    "recommendedRenderWidth": 1832,
+    "recommendedRenderHeight": 1920,
+    "minStreamFormatWidth": 512,
+    "maxStreamFormatWidth": 1536
+  },
+  "vrlink_hollywood_controller_left": {
+    "modelNumber": "KitVR Touch Left",
+    "serialNumber": "KITVR-LINK-LEFT",
+    "trackingSystemName": "KitVR",
+    "renderModelName": "generic_controller",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch"
+  },
+  "vrlink_hollywood_controller_right": {
+    "modelNumber": "KitVR Touch Right",
+    "serialNumber": "KITVR-LINK-RIGHT",
+    "trackingSystemName": "KitVR",
+    "renderModelName": "generic_controller",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch"
+  },
+  "vrlink_eureka": {
+    "enable": true,
+    "modelNumber": "KitVR Quest 3",
+    "trackingSystemName": "KitVR",
+    "manufacturerName": "Crystal Kitsune Studios",
+    "renderModelName": "generic_hmd",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch",
+    "deviceType": "kitvr/quest",
+    "serialNumber": "KITVR-LINK-HMD",
+    "resourceRoot": "kitvr_steamlink",
+    "recommendedRenderWidth": 2064,
+    "recommendedRenderHeight": 2208,
+    "minStreamFormatWidth": 512,
+    "maxStreamFormatWidth": 1536
+  },
+  "vrlink_eureka_controller_left": {
+    "modelNumber": "KitVR Touch Left",
+    "serialNumber": "KITVR-LINK-LEFT",
+    "trackingSystemName": "KitVR",
+    "renderModelName": "generic_controller",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch"
+  },
+  "vrlink_eureka_controller_right": {
+    "modelNumber": "KitVR Touch Right",
+    "serialNumber": "KITVR-LINK-RIGHT",
+    "trackingSystemName": "KitVR",
+    "renderModelName": "generic_controller",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch"
+  },
+  "vrlink_panther": {
+    "enable": true,
+    "modelNumber": "KitVR Quest 3S",
+    "trackingSystemName": "KitVR",
+    "manufacturerName": "Crystal Kitsune Studios",
+    "renderModelName": "generic_hmd",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch",
+    "deviceType": "kitvr/quest",
+    "serialNumber": "KITVR-LINK-HMD",
+    "resourceRoot": "kitvr_steamlink",
+    "recommendedRenderWidth": 1832,
+    "recommendedRenderHeight": 1920,
+    "minStreamFormatWidth": 512,
+    "maxStreamFormatWidth": 1536
+  },
+  "vrlink_panther_controller_left": {
+    "modelNumber": "KitVR Touch Left",
+    "serialNumber": "KITVR-LINK-LEFT",
+    "trackingSystemName": "KitVR",
+    "renderModelName": "generic_controller",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch"
+  },
+  "vrlink_panther_controller_right": {
+    "modelNumber": "KitVR Touch Right",
+    "serialNumber": "KITVR-LINK-RIGHT",
+    "trackingSystemName": "KitVR",
+    "renderModelName": "generic_controller",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch"
+  },
+  "vrlink_seacliff": {
+    "enable": true,
+    "modelNumber": "KitVR Quest Pro",
+    "trackingSystemName": "KitVR",
+    "manufacturerName": "Crystal Kitsune Studios",
+    "renderModelName": "generic_hmd",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch",
+    "deviceType": "kitvr/quest",
+    "serialNumber": "KITVR-LINK-HMD",
+    "resourceRoot": "kitvr_steamlink",
+    "recommendedRenderWidth": 1800,
+    "recommendedRenderHeight": 1920,
+    "minStreamFormatWidth": 512,
+    "maxStreamFormatWidth": 1536
+  },
+  "vrlink_seacliff_controller_left": {
+    "modelNumber": "KitVR Touch Left",
+    "serialNumber": "KITVR-LINK-LEFT",
+    "trackingSystemName": "KitVR",
+    "renderModelName": "generic_controller",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch"
+  },
+  "vrlink_seacliff_controller_right": {
+    "modelNumber": "KitVR Touch Right",
+    "serialNumber": "KITVR-LINK-RIGHT",
+    "trackingSystemName": "KitVR",
+    "renderModelName": "generic_controller",
+    "inputProfilePath": "{kitvr_steamlink}/input/kitvr_steamlink_controller_profile.json",
+    "controllerType": "kitvr_steamlink_touch"
+  }
+}

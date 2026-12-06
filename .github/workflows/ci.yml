@@ -34,8 +34,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake libvulkan-dev
       - name: Build the Vulkan layer
         run: |
-          cmake -S linux/vklayer -B linux/vklayer/build -DCMAKE_BUILD_TYPE=Release
+          cmake -S linux/vklayer -B linux/vklayer/build -DCMAKE_BUILD_TYPE=Release -DKITVR_LAYER_TESTS=ON
           cmake --build linux/vklayer/build
+          linux/vklayer/build/readback_release_test
           cmake --install linux/vklayer/build --prefix linux/vklayer/package
       - name: Package the layer with its installer
         run: |
@@ -51,35 +52,72 @@ jobs:
           if-no-files-found: error
 
   flatpak:
-    runs-on: ubuntu-24.04 
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
-      options: --privileged
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
 
-      - name: Check Flatpak installation
+      - name: Install Flatpak build tools
         run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder xvfb
           flatpak --version
-          flatpak remotes --system --show-details
-          flatpak repair --system
+          flatpak-builder --version
 
-      - name: Remove preinstalled Flatpak refs
-        run: |
-          flatpak uninstall --system --all --assumeyes || true
+      - name: Configure Flathub user installation
+        run: flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
       - name: Build the Flatpak
-        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        run: |
+          xvfb-run --auto-servernum flatpak-builder \
+            --user \
+            --repo=repo \
+            --disable-rofiles-fuse \
+            --install-deps-from=flathub \
+            --force-clean \
+            --default-branch=master \
+            --arch=x86_64 \
+            flatpak_app packaging/flatpak/com.crystalkitsune.KitVR.yaml
+          flatpak build-bundle repo KitVR-linux-x86_64.flatpak com.crystalkitsune.KitVR master
+
+      - name: Upload the Flatpak
+        uses: actions/upload-artifact@v4
         with:
-          bundle: KitVR-linux-x86_64.flatpak
-          manifest-path: packaging/flatpak/com.crystalkitsune.KitVR.yaml
-          cache-key: flatpak-${{ github.sha }}
-          artifact-name: kitvr-desktop-linux-flatpak
+          name: kitvr-desktop-linux-flatpak
+          path: KitVR-linux-x86_64.flatpak
+          if-no-files-found: error
 
   quest-apk:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+
+      - name: Test Quest native components
+        run: |
+          g++ -std=c++17 -Iquest/app/src/main/cpp \
+            quest/tests/hub_test.cpp quest/app/src/main/cpp/hub/hub.cpp \
+            quest/app/src/main/cpp/hub/modes/*.cpp -o /tmp/kitvr-hub-test
+          python3 quest/tests/hub_art_test.py
+          g++ -std=c++17 -Iquest/app/src/main/cpp \
+            quest/tests/desktop_surface_test.cpp -o /tmp/kitvr-desktop-surface-test
+          g++ -std=c++17 -Iquest/app/src/main/cpp \
+            quest/tests/body_tracker_test.cpp -o /tmp/kitvr-body-tracker-test
+          g++ -std=c++17 -Iquest/tests/stubs -Iquest/app/src/main/cpp \
+            quest/tests/hand_input_test.cpp -o /tmp/kitvr-hand-input-test
+          g++ -std=c++17 -pthread -Iquest/tests/stubs -Iquest/app/src/main/cpp \
+            quest/tests/decoder_output_test.cpp quest/app/src/main/cpp/decoder.cpp \
+            -o /tmp/kitvr-decoder-output-test
+          g++ -std=c++17 -Iquest/app/src/main/cpp quest/tests/control_send_test.cpp \
+            -o /tmp/kitvr-control-send-test
+          g++ -std=c++17 -pthread -Iquest/tests/stubs -Iquest/app/src/main/cpp \
+            quest/tests/session_reconnect_test.cpp quest/app/src/main/cpp/session.cpp \
+            -Wl,--wrap=send -Wl,--wrap=connect -Wl,--wrap=poll -o /tmp/kitvr-session-reconnect-test
+          /tmp/kitvr-body-tracker-test
+          /tmp/kitvr-hub-test
+          /tmp/kitvr-desktop-surface-test
+          /tmp/kitvr-hand-input-test
+          /tmp/kitvr-decoder-output-test
+          /tmp/kitvr-control-send-test
+          /tmp/kitvr-session-reconnect-test
 
       - uses: actions/setup-java@v5
         with:
@@ -160,24 +198,25 @@ jobs:
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item target/release/kitvr-desktop.exe package/
           Copy-Item target/release/kitvr-server.exe package/
+          Copy-Item target/release/kitvr-mascot.exe package/
           Copy-Item target/release/kitvr-updater.exe package/
           Copy-Item README.md package/
           Compress-Archive -Path package/* -DestinationPath KitVR-windows-x86_64.zip
-          Compress-Archive -Path steamvr/package/kitvr -DestinationPath KitVR-steamvr-driver-windows-x86_64.zip
+          Compress-Archive -Path steamvr/package/kitvr, steamvr/package/kitvr_steamlink -DestinationPath KitVR-steamvr-driver-windows-x86_64.zip
 
       - name: Package Linux AppImage
         if: runner.os == 'Linux'
         run: |
           mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/doc/kitvr
-          cp target/release/kitvr-desktop target/release/kitvr-server target/release/kitvr-updater AppDir/usr/bin/
+          cp target/release/kitvr-desktop target/release/kitvr-server target/release/kitvr-updater target/release/kitvr-mascot AppDir/usr/bin/
           cp README.md AppDir/usr/share/doc/kitvr/
           cp packaging/kitvr.desktop AppDir/usr/share/applications/
           rsvg-convert -w 256 -h 256 packaging/kitvr.svg -o AppDir/usr/share/icons/hicolor/256x256/apps/kitvr.png
           wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -O linuxdeploy.AppImage
           chmod +x linuxdeploy.AppImage
-          ./linuxdeploy.AppImage --appimage-extract-and-run --appdir AppDir --desktop-file AppDir/usr/share/applications/kitvr.desktop --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/kitvr.png --executable AppDir/usr/bin/kitvr-desktop --executable AppDir/usr/bin/kitvr-server --executable AppDir/usr/bin/kitvr-updater --output appimage
+          ./linuxdeploy.AppImage --appimage-extract-and-run --appdir AppDir --desktop-file AppDir/usr/share/applications/kitvr.desktop --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/kitvr.png --executable AppDir/usr/bin/kitvr-desktop --executable AppDir/usr/bin/kitvr-server --executable AppDir/usr/bin/kitvr-updater --executable AppDir/usr/bin/kitvr-mascot --output appimage
           mv KitVR-x86_64.AppImage KitVR-linux-x86_64.AppImage
-          tar -C steamvr/package -czf KitVR-steamvr-driver-linux-x86_64.tar.gz kitvr
+          tar -C steamvr/package -czf KitVR-steamvr-driver-linux-x86_64.tar.gz kitvr kitvr_steamlink
 
       - name: Upload desktop package
         uses: actions/upload-artifact@v4
@@ -190,7 +229,7 @@ jobs:
 
   release-apk:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [desktop-package, vklayer, flatpak]
+    needs: [rust, quest-apk, desktop-package, vklayer, flatpak]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

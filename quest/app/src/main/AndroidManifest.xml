@@ -15,6 +15,7 @@
     <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" android:version="1" />
     <uses-feature android:name="oculus.software.handtracking" android:required="false" />
     <uses-feature android:name="oculus.software.body_tracking" android:required="false" />
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -56,6 +57,11 @@
                 <category android:name="com.oculus.intent.category.VR" />
             </intent-filter>
         </activity>
+
+        <provider
+            android:name=".HubSettingsProvider"
+            android:authorities="${applicationId}.hub-settings"
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

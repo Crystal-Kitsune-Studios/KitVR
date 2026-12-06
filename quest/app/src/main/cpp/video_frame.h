@@ -46,6 +46,7 @@ public:
     }
 
     bool isRejected() const { return rejected; }
+    bool isComplete() const { return !rejected && got == count; }
 
     uint32_t id;
     uint16_t count;

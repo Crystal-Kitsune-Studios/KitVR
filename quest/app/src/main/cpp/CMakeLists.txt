@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(OpenXR REQUIRED CONFIG)
 
+file(GLOB HUB_MODES CONFIGURE_DEPENDS hub/modes/*.cpp)
+
 add_library(native_app_glue STATIC
     ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
 target_include_directories(native_app_glue PUBLIC
@@ -14,6 +16,9 @@ target_include_directories(native_app_glue PUBLIC
 add_library(kitvr SHARED
     main.cpp
     wait_scene.cpp
+    hub/hub.cpp
+    hub/scene.cpp
+    ${HUB_MODES}
     session.cpp
     decoder.cpp
     audio.cpp)

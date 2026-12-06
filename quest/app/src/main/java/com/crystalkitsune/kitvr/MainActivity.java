@@ -30,6 +30,7 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -46,11 +47,15 @@ import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -85,11 +90,17 @@ public final class MainActivity extends Activity {
         final String name;
         final String host;
         final boolean manual;
+        String pairingIdentity;
 
         Pc(String name, String host, boolean manual) {
+            this(name, host, manual, host);
+        }
+
+        Pc(String name, String host, boolean manual, String pairingIdentity) {
             this.name = name;
             this.host = host;
             this.manual = manual;
+            this.pairingIdentity = pairingIdentity;
         }
     }
 
@@ -105,8 +116,10 @@ public final class MainActivity extends Activity {
     private TextView updateAction;
     private LinearLayout updateCard;
     private EditText hostInput;
+    private EditText pairingKeyInput;
     private Toggle musicToggle;
     private String selectedHost;
+    private String pendingPairingKey;
     private String updateUrl;
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener discoveryListener;
@@ -114,6 +127,7 @@ public final class MainActivity extends Activity {
     private TextView findButton;
     private String pendingHost;
     private String installedVersion = "";
+    private boolean pairingInProgress;
 
     private final Runnable discoveryTimeout = () -> {
         if (discoveryListener != null && pcs.isEmpty()) {
@@ -180,6 +194,9 @@ public final class MainActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(header);
         panel.addView(divider(), margins(ViewGroup.LayoutParams.MATCH_PARENT, 1, 14, 0));
+        panel.addView(text("Choose a PC address reachable from your Quest, then enter its temporary pairing code. Keep it private.",
+                11.5f, AMBER, false), margins(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 12, 0));
 
         LinearLayout networkHead = sectionHeader("On your network");
         findButton = text("Find PCs", 11.5f, COOL, true);
@@ -233,6 +250,23 @@ public final class MainActivity extends Activity {
         manual.addView(addButton, addParams);
         panel.addView(manual);
 
+        panel.addView(text("Pairing code or saved key", 11.5f, MUTED, false),
+                margins(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 12, 4));
+        pairingKeyInput = new EditText(this);
+        pairingKeyInput.setSingleLine(true);
+        pairingKeyInput.setSelectAllOnFocus(true);
+        pairingKeyInput.setHint("6-digit code from KitVR Desktop");
+        pairingKeyInput.setTextColor(TEXT);
+        pairingKeyInput.setHintTextColor(DIM);
+        pairingKeyInput.setTextSize(13.5f);
+        pairingKeyInput.setTypeface(Typeface.MONOSPACE);
+        pairingKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pairingKeyInput.setPadding(dp(12), 0, dp(12), 0);
+        pairingKeyInput.setBackground(box(RAISED, LINE, 9, 1));
+        pairingKeyInput.setText(getPairingKey(selectedHost));
+        panel.addView(pairingKeyInput, margins(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), 0, 0));
+
         panel.addView(sectionHeader("Options"), margins(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 18, 10));
 
@@ -253,6 +287,81 @@ public final class MainActivity extends Activity {
                 getPreferences(MODE_PRIVATE).edit().putBoolean("waiting_music", checked).apply());
         optionRow.addView(musicToggle, new LinearLayout.LayoutParams(dp(40), dp(22)));
         panel.addView(optionRow);
+
+        LinearLayout curvedRow = new LinearLayout(this);
+        curvedRow.setOrientation(LinearLayout.HORIZONTAL);
+        curvedRow.setGravity(Gravity.CENTER_VERTICAL);
+        curvedRow.setPadding(dp(14), dp(13), dp(14), dp(13));
+        curvedRow.setBackground(box(RAISED, LINE, 10, 1));
+        LinearLayout curvedText = new LinearLayout(this);
+        curvedText.setOrientation(LinearLayout.VERTICAL);
+        curvedText.addView(text("Immersive curved desktop", 14, TEXT, true));
+        curvedText.addView(text("180-degree curved screen for desktop streams", 11.5f, MUTED, false));
+        curvedRow.addView(curvedText, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Toggle curvedToggle = new Toggle(this);
+        curvedToggle.setChecked(getPreferences(MODE_PRIVATE).getBoolean("curved_desktop", false));
+        curvedToggle.setListener(checked ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean("curved_desktop", checked).apply());
+        curvedRow.addView(curvedToggle, new LinearLayout.LayoutParams(dp(40), dp(22)));
+        panel.addView(curvedRow, margins(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 8, 0));
+
+        LinearLayout bootRow = new LinearLayout(this);
+        bootRow.setOrientation(LinearLayout.HORIZONTAL);
+        bootRow.setGravity(Gravity.CENTER_VERTICAL);
+        bootRow.setPadding(dp(14), dp(13), dp(14), dp(13));
+        bootRow.setBackground(box(RAISED, LINE, 10, 1));
+        LinearLayout bootText = new LinearLayout(this);
+        bootText.setOrientation(LinearLayout.VERTICAL);
+        bootText.addView(text("Boot straight to desktop", 14, TEXT, true));
+        bootText.addView(text("Skip the Hub (WIP) when connecting", 11.5f, MUTED, false));
+        bootRow.addView(bootText, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Toggle bootToggle = new Toggle(this);
+        bootToggle.setChecked(getPreferences(MODE_PRIVATE).getBoolean("boot_desktop", true));
+        bootToggle.setListener(checked ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean("boot_desktop", checked).apply());
+        bootRow.addView(bootToggle, new LinearLayout.LayoutParams(dp(40), dp(22)));
+        panel.addView(bootRow, margins(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 8, 0));
+
+        LinearLayout cycleRow = new LinearLayout(this);
+        cycleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView cycleText = text("Hub local day/night cycle", 14, TEXT, true);
+        cycleRow.addView(cycleText, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        Toggle cycleToggle = new Toggle(this);
+        cycleToggle.setChecked(getPreferences(MODE_PRIVATE).getBoolean("hub_day_cycle", true));
+        cycleToggle.setListener(checked ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean("hub_day_cycle", checked).apply());
+        cycleRow.addView(cycleToggle, new LinearLayout.LayoutParams(dp(40), dp(22)));
+        panel.addView(cycleRow);
+
+        LinearLayout muteRow = new LinearLayout(this);
+        muteRow.setGravity(Gravity.CENTER_VERTICAL);
+        muteRow.addView(text("Mute Hub ambience", 14, TEXT, true),
+                new LinearLayout.LayoutParams(0, dp(36), 1f));
+        Toggle muteToggle = new Toggle(this);
+        muteToggle.setChecked(getPreferences(MODE_PRIVATE).getBoolean("hub_ambient_mute", false));
+        muteToggle.setListener(checked ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean("hub_ambient_mute", checked).apply());
+        muteRow.addView(muteToggle, new LinearLayout.LayoutParams(dp(40), dp(22)));
+        panel.addView(muteRow);
+        panel.addView(text("Hub ambience volume", 11.5f, MUTED, false));
+        SeekBar ambientVolume = new SeekBar(this);
+        ambientVolume.setMax(100);
+        ambientVolume.setProgress(getPreferences(MODE_PRIVATE).getInt("hub_ambient_volume", 10));
+        ambientVolume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                if (fromUser) getPreferences(MODE_PRIVATE).edit().putInt("hub_ambient_volume", value).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        panel.addView(ambientVolume);
+        panel.addView(text("Bitrate, resolution and refresh rate are configured on the PC.",
+                11.5f, MUTED, false), margins(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 4, 0));
 
         updateCard = new LinearLayout(this);
         updateCard.setOrientation(LinearLayout.HORIZONTAL);
@@ -357,6 +466,9 @@ public final class MainActivity extends Activity {
         int slash = host.indexOf('/');
         if (slash > 0) host = host.substring(0, slash);
         if (knownHosts.contains(host)) {
+            if (!host.equals(selectedHost)) {
+                pairingKeyInput.setText(getPairingKey(host));
+            }
             selectedHost = host;
             renderPcs();
             setStatus("Already in your list.", false);
@@ -366,6 +478,7 @@ public final class MainActivity extends Activity {
         knownHosts.add(host);
         selectedHost = host;
         saveSavedPcs();
+        pairingKeyInput.setText(getPairingKey(host));
         hostInput.setText("");
         hostInput.clearFocus();
         ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE))
@@ -420,6 +533,9 @@ public final class MainActivity extends Activity {
         row.addView(pc.manual ? badge("Manual", false) : badge("Found", true));
 
         row.setOnClickListener(v -> {
+            if (!pc.host.equals(selectedHost)) {
+                pairingKeyInput.setText(getPairingKey(pc.host));
+            }
             selectedHost = pc.host;
             getPreferences(MODE_PRIVATE).edit().putString("host", pc.host).apply();
             renderPcs();
@@ -440,12 +556,24 @@ public final class MainActivity extends Activity {
     }
 
     private void connect() {
+        if (pairingInProgress) return;
         if (selectedHost == null || selectedHost.isEmpty()) {
             setStatus("Pick a PC first, or add one by address.", true);
             return;
         }
         String host = selectedHost;
+        String pairingKey = pairingKeyInput.getText().toString().trim().toLowerCase(Locale.ROOT);
+        if (pairingKey.matches("[0-9]{6}")) {
+            pairWithCode(host, pairingKey);
+            return;
+        }
+        if (!pairingKey.matches("[0-9a-f]{64}")) {
+            pairingKeyInput.setError("Enter the 6-digit code from KitVR Desktop");
+            setStatus("Select Pair a Quest on your PC, then enter its code.", true);
+            return;
+        }
         getPreferences(MODE_PRIVATE).edit().putString("host", host).apply();
+        savePairingKey(host, pairingKey);
         ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE))
                 .hideSoftInputFromWindow(hostInput.getWindowToken(), 0);
         ArrayList<String> missingPermissions = new ArrayList<>();
@@ -457,19 +585,74 @@ public final class MainActivity extends Activity {
         }
         if (!missingPermissions.isEmpty()) {
             pendingHost = host;
+            pendingPairingKey = pairingKey;
             setStatus("Allow optional hand and body tracking, or deny and keep using controllers.",
                     false);
             requestPermissions(missingPermissions.toArray(new String[0]), REQUEST_TRACKING_PERMISSIONS);
             return;
         }
-        launchNative(host);
+        launchNative(host, pairingKey);
     }
 
-    private void launchNative(String host) {
-        setStatus("Starting KitVR. Make sure the server is running on " + host + ".", false);
+    private void pairWithCode(String host, String code) {
+        String uuid = getPreferences(MODE_PRIVATE).getString("device_uuid", null);
+        if (uuid == null) {
+            uuid = UUID.randomUUID().toString();
+            if (!getPreferences(MODE_PRIVATE).edit().putString("device_uuid", uuid).commit()) {
+                setStatus("Could not save this headset's device ID.", true);
+                return;
+            }
+        }
+        final String deviceUuid = uuid;
+        final String deviceName = Build.MODEL == null || Build.MODEL.trim().isEmpty()
+                ? "Quest headset" : Build.MODEL.trim();
+        pairingInProgress = true;
+        setStatus("Pairing securely with " + host + "...", false);
+        new Thread(() -> {
+            try {
+                String key = PairingClient.pair(host, code, deviceUuid, deviceName);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    pairingInProgress = false;
+                    savePairingKey(host, key);
+                    if (host.equals(selectedHost)) {
+                        pairingKeyInput.setText(key);
+                        connect();
+                    } else {
+                        setStatus("Paired " + host + ". Select it to connect.", false);
+                    }
+                });
+            } catch (Exception error) {
+                android.util.Log.w("KitVR", "Secure pairing failed", error);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    pairingInProgress = false;
+                    setStatus("Pairing failed. Check the code and start pairing again on your PC.", true);
+                });
+            }
+        }, "kitvr-pairing").start();
+    }
+
+    private void launchNative(String host, String pairingKey) {
+        setStatus("Starting an encrypted KitVR session with " + host + ".", false);
         Intent intent = new Intent(this, KitVrActivity.class);
         intent.putExtra("host", host);
+        intent.putExtra("pairing_key", pairingKey);
         intent.putExtra("waiting_music", getPreferences(MODE_PRIVATE).getBoolean("waiting_music", true));
+        intent.putExtra("curved_desktop",
+                getPreferences(MODE_PRIVATE).getBoolean("curved_desktop", false) ? "1" : "0");
+        intent.putExtra("boot_desktop",
+                getPreferences(MODE_PRIVATE).getBoolean("boot_desktop", true) ? "1" : "0");
+        intent.putExtra("hub_day_cycle",
+                getPreferences(MODE_PRIVATE).getBoolean("hub_day_cycle", true) ? "1" : "0");
+        intent.putExtra("hub_ambient_mute",
+                getPreferences(MODE_PRIVATE).getBoolean("hub_ambient_mute", false));
+        intent.putExtra("hub_ambient_volume",
+                getPreferences(MODE_PRIVATE).getInt("hub_ambient_volume", 10));
+        intent.putExtra("hub_ambient_mute_native",
+                getPreferences(MODE_PRIVATE).getBoolean("hub_ambient_mute", false) ? "1" : "0");
+        intent.putExtra("hub_ambient_volume_native",
+                Integer.toString(getPreferences(MODE_PRIVATE).getInt("hub_ambient_volume", 10)));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK
                 | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         ActivityOptions options = ActivityOptions.makeBasic();
@@ -483,9 +666,58 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQUEST_TRACKING_PERMISSIONS && pendingHost != null) {
             String host = pendingHost;
+            String pairingKey = pendingPairingKey;
             pendingHost = null;
-            launchNative(host);
+            pendingPairingKey = null;
+            if (pairingKey != null) launchNative(host, pairingKey);
         }
+    }
+
+    private String pairingKeyPreferenceKey(String host) {
+        String identity = host == null ? "" : host;
+        if (host != null) {
+            for (Pc pc : pcs) {
+                if (host.equals(pc.host)) {
+                    identity = pc.pairingIdentity;
+                    break;
+                }
+            }
+        }
+        return "pairing_key:" + identity;
+    }
+
+    private String getPairingKey(String host) {
+        if (host == null) return "";
+        String key = getPreferences(MODE_PRIVATE)
+                .getString(pairingKeyPreferenceKey(host), null);
+        return key != null ? key
+                : getPreferences(MODE_PRIVATE).getString("pairing_key:" + host, "");
+    }
+
+    private void savePairingKey(String host, String key) {
+        getPreferences(MODE_PRIVATE).edit()
+                .putString(pairingKeyPreferenceKey(host), key)
+                .putString("pairing_key:" + host, key)
+                .apply();
+    }
+
+    private void adoptPairingIdentity(Pc pc, String pairingIdentity) {
+        if (pc.pairingIdentity.equals(pairingIdentity)) return;
+        String oldKey = getPreferences(MODE_PRIVATE)
+                .getString("pairing_key:" + pc.pairingIdentity, null);
+        pc.pairingIdentity = pairingIdentity;
+        if (oldKey != null) {
+            getPreferences(MODE_PRIVATE).edit()
+                    .putString("pairing_key:" + pairingIdentity, oldKey)
+                    .apply();
+        }
+    }
+
+    private Pc findPc(String host) {
+        for (Pc pc : pcs) {
+            if (pc.host.equals(host)) return pc;
+        }
+        return null;
     }
 
     private void discoverServers() {
@@ -521,17 +753,30 @@ public final class MainActivity extends Activity {
 
                     @Override
                     public void onServiceResolved(NsdServiceInfo info) {
-                        Inet4Address address = findIpv4Address(info);
-                        if (address == null) return;
-                        String host = address.getHostAddress();
-                        if (host == null) return;
+                        List<String> hosts = findIpv4Addresses(info);
+                        if (hosts.isEmpty()) return;
                         String name = info.getServiceName();
-                        final String label = (name == null || name.isEmpty()) ? host : name;
+                        final String label = (name == null || name.isEmpty()) ? hosts.get(0) : name;
+                        List<String> identityHosts = new ArrayList<>(hosts);
+                        Collections.sort(identityHosts);
+                        final String pairingIdentity = (name == null || name.isEmpty())
+                                ? hosts.get(0)
+                                : "service:" + name + ":" + String.join(",", identityHosts);
                         runOnUiThread(() -> {
-                            if (!knownHosts.add(host)) return;
-                            Pc pc = new Pc(label, host, false);
-                            pcs.add(pc);
-                            if (selectedHost == null) selectedHost = pc.host;
+                            for (String host : hosts) {
+                                Pc existing = findPc(host);
+                                if (existing != null) {
+                                    adoptPairingIdentity(existing, pairingIdentity);
+                                    if (host.equals(selectedHost)) {
+                                        pairingKeyInput.setText(getPairingKey(host));
+                                    }
+                                    continue;
+                                }
+                                if (!knownHosts.add(host)) continue;
+                                Pc pc = new Pc(label, host, false, pairingIdentity);
+                                pcs.add(pc);
+                                if (selectedHost == null) selectedHost = pc.host;
+                            }
                             renderPcs();
                         });
                     }
@@ -595,14 +840,56 @@ public final class MainActivity extends Activity {
         return normalized.equals("_kitvr._tcp");
     }
 
-    private static Inet4Address findIpv4Address(NsdServiceInfo service) {
+    private static List<String> findIpv4Addresses(NsdServiceInfo service) {
+        Set<String> hosts = new LinkedHashSet<>();
+        addIpv4Address(hosts, service.getHost());
         if (Build.VERSION.SDK_INT >= 34) {
             for (InetAddress address : service.getHostAddresses()) {
-                if (address instanceof Inet4Address) return (Inet4Address) address;
+                addIpv4Address(hosts, address);
             }
         }
-        InetAddress address = service.getHost();
-        return address instanceof Inet4Address ? (Inet4Address) address : null;
+        byte[] advertisedAddresses = service.getAttributes().get("ips");
+        if (advertisedAddresses != null) {
+            String value = new String(advertisedAddresses, StandardCharsets.UTF_8);
+            for (String candidate : value.split(",")) {
+                addIpv4Address(hosts, parseIpv4Address(candidate));
+            }
+        }
+        return new ArrayList<>(hosts);
+    }
+
+    private static void addIpv4Address(Set<String> hosts, InetAddress address) {
+        if (!(address instanceof Inet4Address)
+                || address.isAnyLocalAddress()
+                || address.isLoopbackAddress()
+                || address.isLinkLocalAddress()
+                || address.isMulticastAddress()
+                || address.getHostAddress().equals("255.255.255.255")) {
+            return;
+        }
+        hosts.add(address.getHostAddress());
+    }
+
+    private static Inet4Address parseIpv4Address(String value) {
+        String[] parts = value.trim().split("\\.", -1);
+        if (parts.length != 4) return null;
+        byte[] address = new byte[4];
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].isEmpty() || parts[i].length() > 3) return null;
+            int octet = 0;
+            for (int j = 0; j < parts[i].length(); j++) {
+                char digit = parts[i].charAt(j);
+                if (digit < '0' || digit > '9') return null;
+                octet = octet * 10 + digit - '0';
+            }
+            if (octet > 255) return null;
+            address[i] = (byte) octet;
+        }
+        try {
+            return (Inet4Address) InetAddress.getByAddress(address);
+        } catch (java.net.UnknownHostException impossible) {
+            return null;
+        }
     }
 
     private void checkForUpdate() {

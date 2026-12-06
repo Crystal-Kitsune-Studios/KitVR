@@ -1,0 +1,7 @@
+{
+  "alwaysActivate": true,
+  "name": "kitvr_steamlink",
+  "directory": "",
+  "resourceOnly": true,
+  "hmd_presence": []
+}

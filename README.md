@@ -20,7 +20,8 @@ SECURITY.md     supported versions and how to report vulnerabilities
 
 You need Rust, ffmpeg on your PATH, and a Quest with developer mode enabled.
 
-1. On the PC (Windows or Linux), allow TCP 9943 and UDP 9944 through the firewall, then:
+1. On the PC (Windows or Linux), allow TCP 9943 and UDP 9944 through the firewall, plus TCP
+   9947 for temporary pairing, then:
 
    ```
    cargo test --workspace
@@ -28,7 +29,16 @@ You need Rust, ffmpeg on your PATH, and a Quest with developer mode enabled.
    ```
 
    This streams ffmpeg's test pattern with software HEVC encoding, so it works on any machine.
-   Set `KITVR_FFMPEG` if ffmpeg is not on PATH.
+   Set `KITVR_FFMPEG` if ffmpeg is not on PATH. On first run, the server creates a private pairing
+   key. Start a temporary pairing window with `kitvr-server --pair` or **Pair a Quest** in KitVR
+   Desktop, then enter the six-digit code on the Quest. It expires after two minutes or five
+   attempts. The Quest saves the strong key in app-private storage for future connections. The original
+   `kitvr-server --show-pairing-key` workflow remains available for older clients.
+   KitVR Desktop lists headsets paired with the updated app by model and app-generated UUID.
+   New pairings use independent keys and can be revoked in **Paired devices**. Revoking a device
+   also rotates the older shared key, so all shared-key clients must pair again. Other individually
+   paired devices remain authorized. Older clients without device metadata appear as unnamed headsets.
+   Pair older connections again to give them individual credentials.
 
 2. Build and install the Quest app, launch it, and select **Find PCs** to discover the server.
   You can still enter the PC's IP address manually. See [quest/README.md](quest/README.md).
@@ -47,6 +57,8 @@ You need Rust, ffmpeg on your PATH, and a Quest with developer mode enabled.
    `videoconvert`, `videoscale`, `videorate`, `queue`, and `fdsink` plugins.
    If desktop detail breaks up at low bitrates, try a higher bitrate (for example
    `--bitrate-kbps 20000` at 1280x720) if your network can sustain it.
+   The default is 20000 kbps. If the Quest reports repeated lost frames, lower the bitrate;
+   a 12000 kbps setting streamed without further loss in a Quest 2 test.
    Width and height must be even, nonzero 16-bit values; fps, bitrate and GOP must be positive.
 
     A side-by-side stereo video file can be shown with one half per eye:
@@ -55,7 +67,8 @@ You need Rust, ffmpeg on your PATH, and a Quest with developer mode enabled.
     cargo run -p kitvr-server --release -- --source file:stereo.mp4 --width 3664 --height 1920 --stereo-sbs
     ```
 
-    `--width` is the combined image width. This does not yet capture live SteamVR frames.
+    `--width` is the combined image width. For SteamVR capture, see the driver and Linux
+    instructions below.
 
 ### Optional desktop app
 
@@ -71,14 +84,46 @@ server output. FFmpeg must be installed and available on `PATH` (or set `KITVR_F
 existing `kitvr-server` command-line workflow remains available without the GUI. Stream choices are
 saved between launches. On first launch, the app walks through PC setup, network requirements, and
 connecting from the Quest; open **Tutorial** in the header to revisit it.
+Open **Themes** to choose a preset or customize desktop background, panel, text, and accent colors.
+The selection and custom colors are saved between launches; they do not change the Quest display.
+Choose **SteamVR** to stream a side-by-side SteamVR capture; start SteamVR with the KitVR
+capture layer or driver first. The captured image must actually contain both eyes.
 
 Mouse control is opt-in: enable **hand/controller mouse** in the desktop app or pass
 `--enable-mouse` to the server. Move your right hand or controller to move the pointer;
 pinch or pull the trigger to left-click, and close your hand or squeeze the grip to right-click.
 Linux requires a desktop portal with RemoteDesktop pointer support and its permission dialog.
 Mouse control resets when tracking is lost or the client disconnects.
-**KitVR connections are not authenticated or encrypted: enable mouse control only on a trusted network.**
+Connections require the Quest pairing key and use authenticated encryption. Keep the key private;
+discovery metadata and network traffic timing and sizes remain visible.
 The option is off at every desktop app launch.
+
+### Desktop avatar
+
+Choose **Choose avatar...** in KitVR Desktop to select a VRM 0.x or 1.0 file you have
+permission to use, or select one from the mascot menu. You can also drop a file on the mascot.
+If the mascot is already open, use its menu or close it before choosing from KitVR Desktop.
+In the Quest launcher, **Immersive curved desktop** wraps the desktop stream onto a
+world-anchored 180-degree screen when supported. The avatar remains part of the captured
+desktop image, rather than a separate 3D object.
+VRChat does not expose an avatar's model through OSC; an avatar available only
+inside VRChat cannot be imported directly. If an avatar faces backward, choose **Reverse avatar
+view** in its menu or launch `kitvr-mascot avatar.vrm --reverse-view`. Enable **Send tracking to
+desktop avatar** before starting the server (or pass `--avatar-tracking`). The left stick moves the character along the
+desktop; head and hand poses drive an approximate animation. On hardware that supplies body
+tracking, valid hips, knees and ankles also drive the legs. Quest 2 has not reported full-body
+tracking support. Tracking stops after packets time out.
+
+Press the left controller's menu button to open the avatar's application list; use the left stick
+to choose an application and X to launch it. You can also use the avatar's on-screen menu and,
+with hand/controller mouse enabled, select applications with the pointer. Windows lists shortcuts
+from the user's and shared Start Menu Programs folders; Store apps without shortcuts there are not
+listed. Linux lists desktop entries outside Flatpak; it cannot launch host applications from Flatpak.
+The avatar uses X11/XWayland on
+Linux; desktop policies can prevent overlay positioning or click-through. This is a separate
+desktop VRM character, not a direct rendering of the VRChat avatar. Tracking forwarded over
+loopback can be read by local processes; enable avatar tracking only when those local processes
+are trusted.
 
 The desktop app checks GitHub Releases on startup and offers the latest platform package when it
 finds a newer version. Choose **Get update** to download and apply it; the app stops its stream and
@@ -92,7 +137,8 @@ tools and plugins required for Wayland capture.
 SteamVR builds also publish a separate `KitVR-steamvr-driver-windows-x86_64.zip` or
 `KitVR-steamvr-driver-linux-x86_64.tar.gz`. This experimental HMD driver registers the headset and
 forwards Quest head/controller poses and basic controller input into SteamVR over loopback UDP
-port 9945. On Windows it also captures SteamVR's composited frames for
+port 9945. Its controller visual defaults to SteamVR's Quest 2 model; the headset model is not
+currently detected. On Windows it also captures SteamVR's composited frames for
 `kitvr-server --source steamvr --stereo-sbs`; see [steamvr/README.md](steamvr/README.md).
 
 Build the tracking prototype locally with CMake 3.22 or newer:
@@ -162,7 +208,7 @@ them with the KitVR packets. It works on both OSes with one code path. Known cos
 - About one extra frame of latency, because a frame is only known to be complete when the next begins.
 - Keyframe requests cannot be honored. The stream uses a fixed GOP (`--gop`, default 60 frames),
   so recovery after packet loss takes up to one second.
-- Mouse control is opt-in and unauthenticated. Audio is raw PCM, not compressed.
+- Mouse control is opt-in and requires pairing. Audio is raw PCM, not compressed.
 
 Replacing the bridge with the native backends in `crates/server/src/platform/` removes these.
 
@@ -178,7 +224,7 @@ Replacing the bridge with the native backends in `crates/server/src/platform/` r
 | Controller and hand input | basic controller emulation and opt-in mouse control |
 | SteamVR frames on Linux (Vulkan layer, virtual display) | streams the SteamVR compositor end to end; headset untested |
 | SteamVR frames on Windows (driver virtual display) | implemented, untested on Windows |
-| Authentication and encryption | not started |
+| Authentication and encryption | protocol v2 pairing and encrypted control/media implemented; Quest 2 tracking and video verified live |
 
 SteamVR streaming and body tracking remain experimental and depend on runtime and hardware support.
 

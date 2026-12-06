@@ -4,6 +4,7 @@ use std::any::Any;
 use std::fmt;
 
 pub use kitvr_proto as proto;
+pub mod paired_devices;
 
 #[derive(Debug)]
 pub struct BackendError(pub String);

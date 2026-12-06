@@ -28,7 +28,7 @@
 namespace kitvr {
 
 constexpr uint32_t kRingMagic = 0x4B565246;  // "KVRF"
-constexpr uint32_t kRingVersion = 1;
+constexpr uint32_t kRingVersion = 2;
 constexpr size_t kRingHeaderBytes = 48;
 // Address space reserved for the ring. Pages are only committed for the frame size in use.
 constexpr uint64_t kRingReserveBytes = kRingHeaderBytes + 8192ull * 8192ull * 4ull;
@@ -74,26 +74,43 @@ public:
         std::string name = env && *env ? env : "kitvr-steamvr";
         if (name.find('\\') == std::string::npos) name = "Local\\" + name;
         const std::wstring wide(name.begin(), name.end());
+        const std::wstring mutexName = wide + L".mutex";
+        mutex_ = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+        if (!mutex_) return false;
+        const DWORD acquired = WaitForSingleObject(mutex_, 5000);
+        if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) {
+            close();
+            return false;
+        }
         mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
                                       static_cast<DWORD>(kRingReserveBytes >> 32),
                                       static_cast<DWORD>(kRingReserveBytes & 0xFFFFFFFF),
                                       wide.c_str());
-        if (!mapping_) return false;
-        base_ = static_cast<uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, 0));
-        if (!base_ || !commit(kRingHeaderBytes)) {
+        if (!mapping_) {
+            ReleaseMutex(mutex_);
             close();
             return false;
         }
+        base_ = static_cast<uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_WRITE, 0, 0, 0));
+        if (!base_ || !commit(kRingHeaderBytes)) {
+            ReleaseMutex(mutex_);
+            close();
+            return false;
+        }
+        std::memset(base_, 0, kRingHeaderBytes);
         writeU32(0, kRingMagic);
         writeU32(4, kRingVersion);
+        ReleaseMutex(mutex_);
         return true;
     }
 
     void close() {
         if (base_) UnmapViewOfFile(base_);
         if (mapping_) CloseHandle(mapping_);
+        if (mutex_) CloseHandle(mutex_);
         base_ = nullptr;
         mapping_ = nullptr;
+        mutex_ = nullptr;
         committed_ = 0;
     }
 
@@ -101,10 +118,18 @@ public:
     // publishes them under a new frame id.
     bool publish(uint32_t width, uint32_t height, uint32_t format, const uint8_t* pixels, uint32_t pitch) {
         if (!base_) return false;
+        if (!width || !height || width > 8192 || height > 8192 || !pixels) return false;
         const uint64_t stride = static_cast<uint64_t>(width) * 4;
         const uint64_t payload = stride * height;
-        if (payload > 0xFFFFFFFFull || kRingHeaderBytes + payload > kRingReserveBytes) return false;
-        if (!commit(kRingHeaderBytes + static_cast<size_t>(payload))) return false;
+        if (pitch < stride || payload > 0xFFFFFFFFull ||
+            kRingHeaderBytes + payload > kRingReserveBytes) return false;
+        const DWORD acquired = WaitForSingleObject(mutex_, 0);
+        if (acquired == WAIT_TIMEOUT) return true; // Drop rather than block the compositor.
+        if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) return false;
+        if (!commit(kRingHeaderBytes + static_cast<size_t>(payload))) {
+            ReleaseMutex(mutex_);
+            return false;
+        }
         writeU32(8, width);
         writeU32(12, height);
         writeU32(16, format);
@@ -127,6 +152,7 @@ public:
         std::memcpy(base_ + 40, &ns, sizeof(ns));
         // Full barrier: the reader's acquire load of the id then sees the pixels above.
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(base_ + 32), static_cast<LONG64>(++frameId_));
+        ReleaseMutex(mutex_);
         return true;
     }
 
@@ -141,6 +167,7 @@ private:
     void writeU32(size_t offset, uint32_t value) { std::memcpy(base_ + offset, &value, sizeof(value)); }
 
     HANDLE mapping_ = nullptr;
+    HANDLE mutex_ = nullptr;
     uint8_t* base_ = nullptr;
     size_t committed_ = 0;
     uint64_t frameId_ = 0;
@@ -228,8 +255,10 @@ public:
         pending_ = false;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context_->Map(staging_, 0, D3D11_MAP_READ, 0, &mapped))) return;
-        ring_.publish(stagingDesc_.Width, stagingDesc_.Height, format_,
-                      static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch);
+        if (!ring_.publish(stagingDesc_.Width, stagingDesc_.Height, format_,
+                           static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch)) {
+            log("KitVR: could not publish the SteamVR frame");
+        }
         context_->Unmap(staging_, 0);
     }
 
